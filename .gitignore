@@ -79,3 +79,6 @@ assets/gep/
 coding-trajectories.jsonl
 .env.evolver
 .env.evolver.local
+
+# BCE Tool local retrieval index
+.bce-tool/
