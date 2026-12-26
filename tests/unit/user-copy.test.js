@@ -111,8 +111,8 @@ describe('user-copy', () => {
 
   it('帮助正文命令清单与实际支持一致（/cancel、相册合并）', () => {
     const help = USER_COPY.helpText(1);
-    // worker.js 私聊路径支持 /cancel（无操作不转发），帮助不得漏列
-    expect(help).toContain('/cancel');
+    expect(help).toMatch(/\/cancel.*仅供管理员.*不会撤回/);
+    expect(help).toMatch(/\/start.*验证状态/);
     // 媒体组会合并为相册转发，帮助应如实说明
     expect(help).toContain('相册');
   });

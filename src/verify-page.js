@@ -74,7 +74,7 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
 <div class="card">
   <div class="icon" aria-hidden="true">🛡️</div>
   <h2>人机验证</h2>
-  <p class="desc">请完成下方验证以确认您不是机器人。<br>验证通过后您的消息将自动送达。</p>
+  <p class="desc">请完成下方验证。<br>通过后，暂存的消息会排队转交给管理员。</p>
   <div class="turnstile-container">
     <div class="cf-turnstile" data-sitekey="{{SITE_KEY}}" data-callback="onTurnstileSuccess" data-error-callback="onTurnstileError"></div>
   </div>
@@ -82,7 +82,7 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
   <noscript>
     <p class="noscript-tip">当前浏览器已禁用 JavaScript，无法完成人机验证。请启用 JavaScript 后刷新本页，或改用系统浏览器打开链接。</p>
   </noscript>
-  <a id="back-btn" href="tg://resolve">📱 返回 Telegram</a>
+  {{BACK_LINK}}
   <details id="tech-wrap" hidden>
     <summary>技术详情（排障用）</summary>
     <div id="tech-detail"></div>
@@ -165,7 +165,7 @@ function onTurnstileSuccess(token) {
     if (data.success) {
       var msg = '✅ 验证成功！请返回 Telegram 继续对话。';
       if (data.pendingCount > 0) {
-        msg += '（' + data.pendingCount + ' 条消息将于数秒内送达）';
+        msg += '（' + data.pendingCount + ' 条消息已排队，请在 Telegram 查看投递结果）';
       }
       showStatus(msg, 'success');
       document.querySelector('.desc').textContent = '验证完成，请返回 Telegram 查看机器人消息。';
@@ -245,10 +245,10 @@ setTimeout(function() {
 
 /**
  * 渲染验证页：替换模板变量并做 HTML 转义。
- * @param {{siteKey:string, code:string, userId:string, workerUrl:string, verifyExpireMinutes?:number}} params
+ * @param {{siteKey:string, code:string, userId:string, workerUrl:string, verifyExpireMinutes?:number, botUsername?:string}} params
  * @returns {string} 完整 HTML 页面
  */
-export function renderVerifyPage({ siteKey, code, userId, workerUrl, verifyExpireMinutes }) {
+export function renderVerifyPage({ siteKey, code, userId, workerUrl, verifyExpireMinutes, botUsername }) {
   // 过期提示分钟数由调用方按 TURNSTILE_VERIFY_TTL 换算注入，避免跨文件漂移
   const expireMinutes = Number(verifyExpireMinutes) > 0
     ? Math.round(Number(verifyExpireMinutes))
@@ -258,7 +258,16 @@ export function renderVerifyPage({ siteKey, code, userId, workerUrl, verifyExpir
     .replace(/{{CODE}}/g, escapeHtml(code))
     .replace(/{{USER_ID}}/g, escapeHtml(userId))
     .replace(/{{WORKER_URL}}/g, escapeHtml(workerUrl))
-    .replace(/{{VERIFY_EXPIRE_MINUTES}}/g, String(expireMinutes));
+    .replace(/{{VERIFY_EXPIRE_MINUTES}}/g, String(expireMinutes))
+    .replace('{{BACK_LINK}}', renderBackLink(botUsername));
+}
+
+function renderBackLink(botUsername) {
+  const username = String(botUsername ?? '').trim().replace(/^@/, '');
+  if (/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(username)) {
+    return `<a id="back-btn" href="https://t.me/${username}">📱 返回机器人对话</a>`;
+  }
+  return '<a id="back-btn" href="tg://resolve">📱 返回 Telegram</a>';
 }
 
 // 验证页错误提示（缺参/未配置等场景）：与验证页共用视觉语言，避免裸 HTML 与风格割裂
@@ -282,7 +291,7 @@ const VERIFY_ERROR_PAGE_HTML = `<!DOCTYPE html>
   <h2>验证不可用</h2>
   <p class="desc">{{DESC}}</p>
   <div class="error">❌ 无法继续验证</div>
-  <a id="back-btn" href="tg://resolve">📱 返回 Telegram</a>
+  {{BACK_LINK}}
   <div class="footer">私聊网关 · 人机验证<br>
     <a href="${GATEWAY_REPO}" target="_blank" rel="noopener noreferrer">项目地址 GitHub ↗</a>
   </div>
@@ -292,10 +301,10 @@ const VERIFY_ERROR_PAGE_HTML = `<!DOCTYPE html>
 
 /**
  * 渲染验证错误页：链接缺参、验证未配置等场景的统一降级提示。
- * @param {{message?:string, hint?:string}} [opts] - message 为原因说明，hint 为补充引导
+ * @param {{message?:string, hint?:string, botUsername?:string}} [opts]
  * @returns {string} 完整 HTML 页面
  */
-export function renderVerifyErrorPage({ message = '验证链接无效或已失效。', hint = '' } = {}) {
+export function renderVerifyErrorPage({ message = '验证链接无效或已失效。', hint = '', botUsername } = {}) {
   const desc = [escapeHtml(message), escapeHtml(hint)].filter(Boolean).join('<br>');
-  return VERIFY_ERROR_PAGE_HTML.replace(/{{DESC}}/g, desc);
+  return VERIFY_ERROR_PAGE_HTML.replace(/{{DESC}}/g, desc).replace('{{BACK_LINK}}', renderBackLink(botUsername));
 }

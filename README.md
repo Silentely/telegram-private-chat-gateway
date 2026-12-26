@@ -23,7 +23,7 @@ Telegram Private Chat Gateway 将机器人收到的私聊安全地接入 Telegra
 
 | 能力 | 说明 |
 |------|------|
-| 双向会话 | 私聊消息进入独立 Forum Topic，管理员回复会发送回对应用户 |
+| 双向会话 | 私聊消息进入独立 Forum Topic，单条消息支持双向引用回复 |
 | 安全 Webhook | 校验 Telegram Secret Token、JSON Content-Type 和 1 MiB 请求体限制 |
 | 幂等处理 | 同一个 Telegram Update 只处理一次，失败任务可按状态重试 |
 | 人机验证 | 支持 Cloudflare Turnstile，并可在未配置时使用本地题库 |
@@ -88,6 +88,7 @@ pnpm run build:single
 | Binding `TOPIC_MAP` | **KV Namespace** |
 | Binding `TG_BOT_DB` | **D1 Database**（不是 Text 变量） |
 | Secret `BOT_TOKEN` / `WEBHOOK_SECRET` | Secret；后者至少 32 字节 |
+| Text `BOT_USERNAME` | 可选，填机器人用户名（如 `ExampleSupportBot`），验证页可直接返回对话 |
 | Text `SUPERGROUP_ID` | 必须以 `-100` 开头 |
 | Text `OWNER_IDS` | 恢复 Owner，强烈建议配置 |
 | Cron | 建议 `* * * * *` 和 `0 3 * * *` |
@@ -124,17 +125,22 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=<WORKER_URL>&secret_token
 
 | 入口 | 作用 |
 |------|------|
-| `/menu` | 按钮首页（推荐） |
+| `/menu` | 按钮首页，显示待回复人数 |
+| `/pending` | 等待最久的会话排在前面，点姓名跳到首条待回复消息 |
 | `/sysinfo` | 系统分页：概览 / 存储 / 错误 / 今日 / 活跃 |
 | `/stats` | 今日统计（CST 日切、较昨日、近 7 日趋势与峰值日、热力） |
 | `/rank` | 今日活跃排行 + CST 小时热力，可点进用户面板 |
 | `/find 词` | 按 UID / 用户名 / 姓名查找 |
-| `/notes 词` | 搜索管理员备注 |
+| `/notes` · `/notes 关键词` · `/notes uid:123456` | 列出备注、搜索备注正文、按用户 ID 精确查找 |
 | `/panel` `/info` | 用户话题内：快捷面板与资料 |
 | `/note 词` | 用户话题内：写/看备注 |
 | `/ban` `/close` `/reset` | 需二次确认；另有 mute / open / trust 等 |
 | `/cleanup` | 清理无效话题（需二次确认） |
 | `/synccommands` | Owner 同步 Bot 斜杠命令菜单 |
+
+管理员在话题里用 Telegram 的「回复」选中访客的问题，访客会看到回复指向自己的原消息。访客也能这样回复客服。找不到对应消息时会按普通消息投递。
+
+私聊出现「已排队」时请等待系统自动重试。「已转交客服」表示已转交到客服话题。客服在话题中看到排队提示后，可在同一条回执查看补发结果。
 
 日切与热力展示使用 **中国时间 CST（UTC+8）**。私聊用户仅 `/start` `/help`（及验证流程）。
 

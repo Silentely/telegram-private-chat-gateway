@@ -167,33 +167,38 @@ pnpm run sync-docs
 | `isAdminUser` | L726 | — |
 | `shuffleArray` | L757 | Fisher-Yates 洗牌算法 |
 | `checkRateLimit` | L767 | 速率限制检查 |
-| `sendHourlyNotice` | L1114 | 低频状态（封禁/静音）每小时最多提醒一次：避免用户反复发送时被重复打扰。 |
-| `handlePrivateMessage` | L1126 | — |
-| `forwardToTopic` | L1243 | 职责：前置检查 → 获取/创建话题 → 健康检查 → 执行转发 |
-| `checkThreadHealth` | L1337 | 话题健康检查 — 双层缓存（内存 + KV）+ 探测 |
-| `executeMessageForward` | L1400 | 执行消息转发 — forwardMessage → copyMessage 降级 + 重定向检测 |
-| `handleForwardRedirect` | L1437 | 处理转发重定向 — 删除误投消息 + 触发重建 |
-| `notifyAdmin` | L1470 | 同类型告警按 ALERT_THROTTLE_MS 节流；发送失败仅记录日志，不得影响主流程。 |
-| `handleForwardFailure` | L1489 | 处理转发失败 — 话题丢失检测 + copyMessage 降级 + 通知管理员 |
-| `removeCommandBotSuffix` | L1544 | 例如：/listwords@callcosr_bot -> /listwords |
-| `handleAdminReply` | L1550 | — |
-| `isOwnerUser` | L1565 | --- 管理员命令处理函数 --- |
-| `resolveThreadIdForUser` | L1573 | — |
-| `_handleAdminReplyInner` | L1582 | 职责：权限检查 → 全局命令路由 → 用户反查 → 话题内指令路由 → 消息转发 |
-| `findPreviousDelivery` | L1731 | — |
-| `trackDeliveryResult` | L1751 | — |
-| `enqueueVerificationReplay` | L1771 | — |
-| `runVerificationReplay` | L1781 | — |
-| `userDeliveryBlocked` | L1785 | — |
-| `deliverQueuedMessage` | L1794 | — |
-| `notifyReplyDelivery` | L1846 | — |
-| `notifyQueuedDeliveryFailure` | L1860 | — |
-| `createTopic` | L1875 | ---------------- 其他辅助函数 ---------------- |
-| `updateThreadStatus` | L1883 | — |
-| `buildTopicTitle` | L1891 | 资料缺失时勿在调用方传入仅 { id } 的 from（会退化为 "User"）；应先 resolveUserFromForTopic。 |
-| `getTelegramClient` | L1920 | — |
-| `tgCall` | L1942 | — |
-| `runScheduled` | L1972 | — |
+| `sendHourlyNotice` | L1119 | 低频状态（封禁/静音）每小时最多提醒一次：避免用户反复发送时被重复打扰。 |
+| `handlePrivateMessage` | L1132 | — |
+| `forwardToTopic` | L1250 | 职责：前置检查 → 获取/创建话题 → 健康检查 → 执行转发 |
+| `checkThreadHealth` | L1338 | 话题健康检查 — 双层缓存（内存 + KV）+ 探测 |
+| `executeMessageForward` | L1401 | 执行消息转发 — forwardMessage → copyMessage 降级 + 重定向检测 |
+| `handleForwardRedirect` | L1442 | 处理转发重定向 — 删除误投消息 + 触发重建 |
+| `notifyAdmin` | L1475 | 同类型告警按 ALERT_THROTTLE_MS 节流；发送失败仅记录日志，不得影响主流程。 |
+| `handleForwardFailure` | L1494 | 处理转发失败 — 话题丢失检测 + copyMessage 降级 + 通知管理员 |
+| `removeCommandBotSuffix` | L1546 | 例如：/listwords@callcosr_bot -> /listwords |
+| `handleAdminReply` | L1552 | — |
+| `isOwnerUser` | L1567 | --- 管理员命令处理函数 --- |
+| `resolveThreadIdForUser` | L1575 | — |
+| `_handleAdminReplyInner` | L1584 | 职责：权限检查 → 全局命令路由 → 用户反查 → 话题内指令路由 → 消息转发 |
+| `findPreviousDelivery` | L1748 | — |
+| `pendingReference` | L1773 | 暂存与重试只保存消息编号，绝不保存嵌套的引用消息、作者资料或引用原文。 |
+| `trackDeliveryResult` | L1778 | — |
+| `enqueueVerificationReplay` | L1798 | — |
+| `runVerificationReplay` | L1808 | — |
+| `userDeliveryBlocked` | L1812 | — |
+| `deliverQueuedMessage` | L1821 | — |
+| `notifyPrivateDelivery` | L1874 | — |
+| `replyDeliveryText` | L1900 | — |
+| `notifyReplyDelivery` | L1908 | — |
+| `editReplyReceipt` | L1917 | — |
+| `sendQueuedReplyReceipt` | L1925 | — |
+| `notifyQueuedDeliveryOutcome` | L1941 | — |
+| `createTopic` | L1971 | ---------------- 其他辅助函数 ---------------- |
+| `updateThreadStatus` | L1979 | — |
+| `buildTopicTitle` | L1987 | 资料缺失时勿在调用方传入仅 { id } 的 from（会退化为 "User"）；应先 resolveUserFromForTopic。 |
+| `getTelegramClient` | L2016 | — |
+| `tgCall` | L2038 | — |
+| `runScheduled` | L2068 | — |
 
 ### src/utils.js 纯函数
 
@@ -213,14 +218,14 @@ pnpm run sync-docs
 | `truncateText` | L177 | 编辑通知（user-copy）与按钮标签（admin-ui-format）共用，避免两处截断规则漂移。 |
 | `formatUserName` | L189 | 管理面板/资料卡/看板共用，避免各处重复拼接导致规则漂移。 |
 | `commandArgument` | L207 | 替代各处手写 slice(9) / 正则，统一支持 @bot 后缀，避免命令前缀长度漂移。 |
-| `isAdminCommandText` | L231 | worker.js 私聊拦截与群内权限提示共用同一命令清单，避免两处维护漂移。 |
-| `isPlaceholderTopicTitle` | L242 | 语义 = 旧 worker 规则（=== 'User' 或 /^User @/i）与旧 admin-actions 规则（=== 'User' 或 /^User(\s@|$)/i）的并集。 |
-| `withMessageThreadId` | L254 | 为请求 body 添加 message_thread_id 字段 |
-| `parseSpamKeywords` | L264 | 将 SPAM_KEYWORDS 环境变量解析为关键词数组 |
-| `generateVerifyCode` | L276 | 生成安全的验证 code（16 字节十六进制） |
-| `secureRandomId` | L289 | 字节值超出 [0, limit) 均匀区间时丢弃重采，保证每个字符等概率出现。 |
-| `createThrottle` | L308 | 用于管理告警等高频路径，防止故障期间告警风暴刷屏。 |
-| `normalizeRecentErrorItem` | L336 | 避免两处各自实现同一套截断规则导致展示漂移。 |
+| `isAdminCommandText` | L232 | worker.js 私聊拦截与群内权限提示共用同一命令清单，避免两处维护漂移。 |
+| `isPlaceholderTopicTitle` | L243 | 语义 = 旧 worker 规则（=== 'User' 或 /^User @/i）与旧 admin-actions 规则（=== 'User' 或 /^User(\s@|$)/i）的并集。 |
+| `withMessageThreadId` | L255 | 为请求 body 添加 message_thread_id 字段 |
+| `parseSpamKeywords` | L265 | 将 SPAM_KEYWORDS 环境变量解析为关键词数组 |
+| `generateVerifyCode` | L277 | 生成安全的验证 code（16 字节十六进制） |
+| `secureRandomId` | L290 | 字节值超出 [0, limit) 均匀区间时丢弃重采，保证每个字符等概率出现。 |
+| `createThrottle` | L309 | 用于管理告警等高频路径，防止故障期间告警风暴刷屏。 |
+| `normalizeRecentErrorItem` | L337 | 避免两处各自实现同一套截断规则导致展示漂移。 |
 
 <!-- AUTO-GENERATED END: functions -->
 

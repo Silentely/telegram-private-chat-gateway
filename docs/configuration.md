@@ -76,6 +76,10 @@ openssl rand -hex 32
 
 若误配为字符串变量，Webhook 路径会返回 `D1 'TG_BOT_DB' is a string variable, not a D1 Database binding` 的引导性错误；Cron 路径可能仍显示原始 `db.prepare is not a function`。
 
+## 验证页返回入口
+
+可选 Text 变量 `BOT_USERNAME` 填写当前机器人的公开用户名，如 `ExampleSupportBot` 或 `@ExampleSupportBot`。验证页和错误页会显示「返回机器人对话」。仅允许字母开头、总长 5–32 位的字母、数字和下划线。留空或格式无效时显示通用「返回 Telegram」按钮。该变量不影响验证方式的选择。
+
 ## Turnstile 配置
 
 Turnstile 需要以下三项同时存在：

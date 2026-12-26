@@ -71,6 +71,7 @@ export function createVerificationModule(deps) {
     secureRandomId,
     logger,
   } = deps;
+  const pendingChallenges = new WeakMap();
 
   /**
    * 调用 Cloudflare Turnstile API 验证 token
@@ -109,10 +110,50 @@ export function createVerificationModule(deps) {
 
   async function sendVerificationChallenge(userId, env, pendingMsgId, from = null) {
     if (from) await saveUserProfileSnapshot(env, userId, from);
+    const hasTurnstile = Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY && env.VERIFICATION_PAGE_URL);
+
+    // 同一 isolate 内的连续消息等待前一张验证卡建立，再读取卡片状态。
+    const kv = env.TOPIC_MAP;
+    let active = pendingChallenges.get(kv);
+    if (!active) {
+      active = new Map();
+      pendingChallenges.set(kv, active);
+    }
+    const key = String(userId);
+    const previous = active.get(key);
+    const issue = async () => {
+      const messageId = pendingMsgId?.id ?? pendingMsgId;
+      if (pendingMsgId?.replyId) await rememberPendingReply(env, userId, messageId, pendingMsgId.replyId);
+      return sendChallenge(userId, env, messageId, hasTurnstile);
+    };
+    // 如果上一条下发失败，回滚结束后下一条仍可创建新卡。
+    const challenge = previous ? previous.then(issue, issue) : issue();
+    active.set(key, challenge);
+    try {
+      return await challenge;
+    } finally {
+      if (active.get(key) === challenge) active.delete(key);
+    }
+  }
+
+  async function rememberPendingReply(env, userId, messageId, replyId) {
+    // 保持两种验证的待发列表都只含消息 ID，旧 Worker 回退后仍能投递正文。
+    const key = `pending_quotes:${userId}`;
+    try {
+      const stored = await safeGetJSON(env, key, []);
+      const entries = Array.isArray(stored) ? stored.filter(entry => entry?.id !== messageId) : [];
+      const quotes = [...entries, { id: messageId, replyId }].slice(-config.PENDING_MAX_MESSAGES);
+      await env.TOPIC_MAP.put(key, JSON.stringify(quotes), { expirationTtl: config.TURNSTILE_VERIFY_TTL });
+    } catch (error) {
+      logger.warn('pending_quote_write_failed', { userId, error: error?.name });
+    }
+  }
+
+  async function sendChallenge(userId, env, pendingMsgId, hasTurnstile) {
     // 追踪已写入的 KV 键，用于异常时回滚
     const writtenKeys = [];
     try {
-      return await _sendVerificationChallengeInner(userId, env, pendingMsgId, writtenKeys);
+      return await sendOrReuseChallenge(userId, env, pendingMsgId, writtenKeys, hasTurnstile);
     } catch (e) {
       logger.error('verification_challenge_failed', e, { userId });
       // 回滚已写入的部分状态，避免用户卡在无效验证状态
@@ -123,10 +164,24 @@ export function createVerificationModule(deps) {
     }
   }
 
-  async function _sendVerificationChallengeInner(userId, env, pendingMsgId, writtenKeys) {
+  function hasPendingId(pending, item) {
+    return pending.some(entry => (entry?.id ?? entry) === (item?.id ?? item));
+  }
+
+  async function sendOrReuseChallenge(userId, env, pendingMsgId, writtenKeys, hasTurnstile) {
     // 检查是否已有进行中的验证
     const existingChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
-    if (existingChallenge) {
+    if (hasTurnstile && existingChallenge?.startsWith('turnstile:')) {
+      const code = existingChallenge.slice('turnstile:'.length);
+      if (await env.TOPIC_MAP.get(`turnstile_code:${code}`) === String(userId)) {
+        if (pendingMsgId) {
+          await addTurnstilePendingMessage(userId, env, pendingMsgId);
+        } else {
+          await tgCall(env, 'sendMessage', { chat_id: userId, text: VERIFY_COPY.resumeChallenge });
+        }
+        return true;
+      }
+    } else if (existingChallenge && !existingChallenge.startsWith('turnstile:')) {
       // 有正在进行的验证：仅将新消息加入待发送队列，避免重复下发题目/触发验证限速
       const chalKey = `chal:${existingChallenge}`;
       const state = await safeGetJSON(env, chalKey, null);
@@ -143,7 +198,7 @@ export function createVerificationModule(deps) {
             pendingIds = [state.pending];
           }
 
-          if (!pendingIds.includes(pendingMsgId)) {
+          if (!hasPendingId(pendingIds, pendingMsgId)) {
             pendingIds.push(pendingMsgId);
             if (pendingIds.length > config.PENDING_MAX_MESSAGES) {
               pendingIds = pendingIds.slice(pendingIds.length - config.PENDING_MAX_MESSAGES);
@@ -152,6 +207,8 @@ export function createVerificationModule(deps) {
             delete state.pending;
             await env.TOPIC_MAP.put(chalKey, JSON.stringify(state), { expirationTtl: config.VERIFY_EXPIRE_SECONDS });
           }
+        } else {
+          await tgCall(env, 'sendMessage', { chat_id: userId, text: VERIFY_COPY.resumeChallenge });
         }
         logger.debug('verification_duplicate_skipped', { userId, verifyId: existingChallenge, hasPending: !!pendingMsgId });
         return true;
@@ -168,15 +225,21 @@ export function createVerificationModule(deps) {
       return false;
     }
 
-    // PR #12: 检查是否配置了 Turnstile
-    const hasTurnstile = !!(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY && env.VERIFICATION_PAGE_URL);
-
     if (hasTurnstile) {
       await sendTurnstileChallenge(userId, env, pendingMsgId, writtenKeys);
     } else {
       await sendLocalQuizChallenge(userId, env, pendingMsgId, writtenKeys);
     }
     return true;
+  }
+
+  async function addTurnstilePendingMessage(userId, env, pendingMsgId) {
+    const pendingKey = `pending_turnstile:${userId}`;
+    const stored = await safeGetJSON(env, pendingKey, null);
+    const pendingIds = Array.isArray(stored) ? stored : [];
+    if (hasPendingId(pendingIds, pendingMsgId)) return;
+    const updated = [...pendingIds, pendingMsgId].slice(-config.PENDING_MAX_MESSAGES);
+    await env.TOPIC_MAP.put(pendingKey, JSON.stringify(updated), { expirationTtl: config.TURNSTILE_VERIFY_TTL });
   }
 
   /**
@@ -191,23 +254,7 @@ export function createVerificationModule(deps) {
     writtenKeys.push(`turnstile_code:${verifyCode}`);
 
     // 存储待转发消息
-    if (pendingMsgId) {
-      const pendingKey = `pending_turnstile:${userId}`;
-      let pendingIds = [];
-      try {
-        const raw = await env.TOPIC_MAP.get(pendingKey);
-        if (raw) pendingIds = JSON.parse(raw);
-      } catch { /* 忽略 */ }
-      if (!Array.isArray(pendingIds)) pendingIds = [];
-      if (!pendingIds.includes(pendingMsgId)) {
-        pendingIds.push(pendingMsgId);
-        if (pendingIds.length > config.PENDING_MAX_MESSAGES) {
-          pendingIds = pendingIds.slice(pendingIds.length - config.PENDING_MAX_MESSAGES);
-        }
-        await env.TOPIC_MAP.put(pendingKey, JSON.stringify(pendingIds), { expirationTtl: config.TURNSTILE_VERIFY_TTL });
-        writtenKeys.push(pendingKey);
-      }
-    }
+    if (pendingMsgId) await addTurnstilePendingMessage(userId, env, pendingMsgId);
 
     // 标记用户正在验证中
     await env.TOPIC_MAP.put(`user_challenge:${userId}`, `turnstile:${verifyCode}`, { expirationTtl: config.TURNSTILE_VERIFY_TTL });
@@ -218,7 +265,7 @@ export function createVerificationModule(deps) {
     // 发送验证按钮
     const verifyMsg = await tgCall(env, "sendMessage", {
       chat_id: userId,
-      text: VERIFY_COPY.turnstileChallenge,
+      text: VERIFY_COPY.turnstileChallenge + VERIFY_COPY.pendingLimit(config.PENDING_MAX_MESSAGES),
       parse_mode: "HTML",
       reply_markup: {
         inline_keyboard: [[
@@ -227,7 +274,7 @@ export function createVerificationModule(deps) {
       }
     });
 
-    // 发送失败时抛出异常，触发外层回滚（清理已写入的 turnstile_code、pending_turnstile、user_challenge）
+    // 回滚无法使用的验证卡，暂存消息留给下一张卡。
     if (!verifyMsg.ok) {
       throw new Error(`Turnstile 验证消息发送失败: ${verifyMsg.description || '未知错误'}`);
     }
@@ -277,7 +324,8 @@ export function createVerificationModule(deps) {
     const quizMsg = await tgCall(env, "sendMessage", {
       chat_id: userId,
       // 有效期分钟数按 VERIFY_EXPIRE_SECONDS 换算注入，避免文案与配置漂移
-      text: VERIFY_COPY.quizChallenge(escapeHtml(challenge.question), config.VERIFY_EXPIRE_SECONDS / 60),
+      text: VERIFY_COPY.quizChallenge(escapeHtml(challenge.question), config.VERIFY_EXPIRE_SECONDS / 60)
+        + VERIFY_COPY.pendingLimit(config.PENDING_MAX_MESSAGES),
       parse_mode: "HTML",
       reply_markup: keyboard
     });
@@ -423,14 +471,26 @@ export function createVerificationModule(deps) {
   }
 
   async function preparePendingMessages(userId, pendingIds, env) {
-    const limited = [...new Set((Array.isArray(pendingIds) ? pendingIds : [])
-      .map(Number).filter(id => Number.isSafeInteger(id) && id > 0))]
-      .slice(-config.PENDING_MAX_MESSAGES)
-      .sort((left, right) => left - right);
+    const references = new Map();
+    // 已有测试版 Worker 可能写过带引用的对象，升级时仍可读。
+
+    for (const item of Array.isArray(pendingIds) ? pendingIds : []) {
+      const id = Number(item?.id ?? item);
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      const replyId = item?.replyId;
+      references.set(id, Number.isSafeInteger(replyId) && replyId > 0 ? replyId : undefined);
+    }
+    const limited = [...references.keys()].slice(-config.PENDING_MAX_MESSAGES).sort((a, b) => a - b);
+    if (!limited.length) return [];
+    const stored = await safeGetJSON(env, `pending_quotes:${userId}`, []);
+    const quotes = new Map();
+    for (const item of Array.isArray(stored) ? stored : []) {
+      if (Number.isSafeInteger(item?.replyId) && item.replyId > 0) quotes.set(item.id, item.replyId);
+    }
     const prepared = [];
-    for (const pendingId of limited) {
-      if (await env.TOPIC_MAP.get(`forwarded:${userId}:${pendingId}`)) continue;
-      const key = await enqueueVerificationReplay(env, userId, pendingId);
+    for (const id of limited) {
+      if (await env.TOPIC_MAP.get(`forwarded:${userId}:${id}`)) continue;
+      const key = await enqueueVerificationReplay(env, userId, id, quotes.get(id) ?? references.get(id));
       if (key) prepared.push(key);
     }
     return prepared;
@@ -438,12 +498,14 @@ export function createVerificationModule(deps) {
 
   async function forwardPendingMessages(userId, pending, env) {
     let forwardedCount = 0;
+    let queuedCount = 0;
     let failedCount = 0;
     let unknownCount = 0;
     for (const key of pending) {
       try {
         const result = await runVerificationReplay(env, key);
         if (result.status === 'delivered' && !result.duplicate) forwardedCount++;
+        if (result.status === 'queued') queuedCount++;
         if (result.status === 'failed') failedCount++;
         if (result.status === 'unknown') unknownCount++;
       } catch (error) {
@@ -451,18 +513,15 @@ export function createVerificationModule(deps) {
         unknownCount++;
       }
     }
-    if (forwardedCount) {
+    const summary = [];
+    if (forwardedCount) summary.push(USER_COPY.pendingDelivered(forwardedCount));
+    if (queuedCount) summary.push(VERIFY_COPY.pendingQueued(queuedCount));
+    if (failedCount) summary.push(VERIFY_COPY.pendingSendFailed);
+    if (unknownCount) summary.push(VERIFY_COPY.pendingDeliveryUnconfirmed);
+    if (summary.length) {
       await tgCall(env, 'sendMessage', {
-        chat_id: Number(userId),
-        text: USER_COPY.pendingDelivered(forwardedCount),
-        parse_mode: 'HTML',
+        chat_id: Number(userId), text: summary.join('\n'), parse_mode: 'HTML',
       });
-    }
-    if (failedCount) {
-      await tgCall(env, 'sendMessage', { chat_id: Number(userId), text: VERIFY_COPY.pendingSendFailed });
-    }
-    if (unknownCount) {
-      await tgCall(env, 'sendMessage', { chat_id: Number(userId), text: VERIFY_COPY.pendingDeliveryUnconfirmed });
     }
   }
 

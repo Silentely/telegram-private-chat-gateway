@@ -218,8 +218,10 @@ export function formatCompareLine(label, todayVal, ydayVal) {
   return `  ${label}  <b>${t}</b>  <i>较昨 ${escapeHtml(formatDelta(t, y))}</i>`;
 }
 
-export function buildAdminHomeKeyboard(isOwner = false) {
+export function buildAdminHomeKeyboard(isOwner = false, pendingCount = null) {
+  const pending = pendingCount == null ? '⏳ 待回复' : `⏳ 待回复 · ${pendingCount}`;
   const rows = [
+    [{ text: pending, callback_data: 'adm:pending:0' }],
     [
       { text: '🖥 系统', callback_data: 'adm:nav:sysinfo' },
       { text: '📊 今日', callback_data: 'adm:nav:stats' },
@@ -227,7 +229,7 @@ export function buildAdminHomeKeyboard(isOwner = false) {
     ],
     [
       { text: '🔍 查找用户', callback_data: 'adm:nav:find' },
-      { text: '🔎 搜备注', callback_data: 'adm:nav:notes' },
+      { text: '🔎 备注列表', callback_data: 'adm:nav:notes' },
       { text: '📝 词库', callback_data: 'adm:nav:listwords' },
     ],
     [
@@ -240,6 +242,49 @@ export function buildAdminHomeKeyboard(isOwner = false) {
     rows.push([{ text: '📡 同步 Bot 菜单', callback_data: 'adm:nav:synccommands' }]);
   }
   return { inline_keyboard: rows };
+}
+
+export const PENDING_PAGE_SIZE = 6;
+
+function waitingTime(since, now) {
+  const minutes = Math.max(0, Math.floor((now - since) / 60000));
+  if (minutes < 1) return '刚刚';
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时${minutes % 60 ? ` ${minutes % 60} 分` : ''}`;
+  return `${Math.floor(hours / 24)} 天${hours % 24 ? ` ${hours % 24} 小时` : ''}`;
+}
+
+export function buildPendingPage(groupId, { total, users }, page, now = Date.now()) {
+  const group = /^-100([1-9]\d*)$/.exec(String(groupId))?.[1];
+  const validId = id => /^[1-9]\d{0,19}$/.test(String(id));
+  const pages = Math.max(1, Math.ceil(total / PENDING_PAGE_SIZE));
+  const lines = ['⏳ <b>待回复</b>', SEP_LINE];
+  const rows = [];
+  if (total == null) {
+    lines.push('暂时无法加载待回复列表。请稍后刷新。');
+  } else if (total === 0) {
+    lines.push('✅ 暂无待回复的会话。');
+  } else {
+    lines.push(`${total} 人 · 第 ${page + 1}/${pages} 页 · 等待最久的排在前面`);
+    lines.push('点击姓名跳到首条待回复消息。客服回复送达后，刷新即可移除。');
+    for (const user of users) {
+      const label = truncateLabel(displayUserLabel(user).replace(/[\r\n]/g, ' '), 16);
+      const wait = waitingTime(user.waitingSince, now);
+      const text = `${label} · ${wait} · ${user.pendingCount} 条`;
+      if (group && validId(user.topicId) && validId(user.firstMessageId)) {
+        rows.push([{ text: `💬 ${text}`, url: `https://t.me/c/${group}/${user.topicId}/${user.firstMessageId}` }]);
+      } else if (validId(user.userId)) {
+        rows.push([{ text: `👤 ${text}`, callback_data: `adm:u:panel:${user.userId}` }]);
+      }
+    }
+  }
+  const nav = [];
+  if (page > 0) nav.push({ text: '◀ 上一页', callback_data: `adm:pending:${page - 1}` });
+  nav.push({ text: '🔄 刷新', callback_data: `adm:pending:${page}` });
+  if (page + 1 < pages) nav.push({ text: '下一页 ▶', callback_data: `adm:pending:${page + 1}` });
+  rows.push(nav, [{ text: '🏠 菜单', callback_data: 'adm:nav:menu' }]);
+  return { text: lines.join('\n'), markup: { inline_keyboard: rows } };
 }
 
 export function buildBanConfirmKeyboard(userId) {

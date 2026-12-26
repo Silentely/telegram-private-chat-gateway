@@ -12,7 +12,8 @@ describe('verify-copy', () => {
     expect(VERIFY_COPY.turnstileChallenge).toMatch(/<b>/);
     expect(VERIFY_COPY.quizChallenge('1+1=?', 5)).toContain('1+1=?');
     expect(VERIFY_COPY.successBody).toMatch(/验证成功/);
-    expect(VERIFY_COPY.successBodyWithPending).toMatch(/送达/);
+    expect(VERIFY_COPY.successBodyWithPending).toMatch(/已排队.*投递结果/);
+    expect(VERIFY_COPY.successBodyWithPending).not.toContain('已送达');
   });
 
   it('题库挑战文案注入有效期分钟数，避免与 VERIFY_EXPIRE_SECONDS 漂移', () => {

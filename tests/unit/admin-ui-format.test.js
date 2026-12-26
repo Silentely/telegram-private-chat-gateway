@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildAdminHomeKeyboard,
+  buildPendingPage,
   buildSysinfoKeyboard,
   buildUserJumpKeyboard,
   buildUserActionKeyboard,
@@ -30,6 +31,24 @@ describe('admin-ui-format', () => {
     expect(flat).toContain('adm:nav:find');
     expect(flat).toContain('adm:nav:notes');
     expect(flat).not.toContain('adm:nav:synccommands');
+  });
+
+  it('待回复按钮限制显示名长度，已等待超过一天时按天显示，异常链接回退到资料卡', () => {
+    const now = Date.UTC(2026, 11, 26, 8);
+    const user = {
+      firstName: 'A'.repeat(70), userId: '4200', topicId: '7', firstMessageId: '81',
+      waitingSince: now - 26 * 3600000, pendingCount: 4,
+    };
+    const { markup } = buildPendingPage('-1001234567890', {
+      total: 2,
+      users: [user, { ...user, userId: '4201', topicId: '7/999' }],
+    }, 0, now);
+    expect(markup.inline_keyboard[0][0]).toEqual({
+      text: '💬 AAAAAAAAAAAAAAA… · 1 天 2 小时 · 4 条',
+      url: 'https://t.me/c/1234567890/7/81',
+    });
+    expect(markup.inline_keyboard[1][0]).toMatchObject({ callback_data: 'adm:u:panel:4201' });
+    expect(markup.inline_keyboard[1][0]).not.toHaveProperty('url');
   });
 
   it('Owner 菜单含 synccommands', () => {

@@ -1,3 +1,5 @@
+import { MESSAGE_LINK_RETENTION_MS } from '../maintenance-service.js';
+
 const UPDATE_PROCESSING_TIMEOUT_MS = 5 * 60 * 1000;
 const USER_UPDATE_COLUMNS = {
   username: 'username',
@@ -21,6 +23,34 @@ function storageValue(key, value) {
     return value == null ? null : String(value);
   }
   return value ?? null;
+}
+
+// 两个方向只比较客服群内的消息 ID。延迟补发的旧回复不能结清后续问题，
+// 编辑映射的 updated_at 也不改变等待时长。
+const PENDING_REPLIES_SQL = `
+  WITH replies AS (
+    SELECT user_id, topic_id, MAX(CAST(source_message_id AS INTEGER)) AS last_reply
+    FROM message_links
+    WHERE direction = 'admin_to_user' AND source_chat_id = ?
+      AND target_chat_id = user_id AND created_at >= ? AND CAST(target_message_id AS INTEGER) > 0
+    GROUP BY user_id, topic_id
+  ), pending AS (
+    SELECT m.user_id, m.topic_id, MIN(m.created_at) AS waiting_since,
+           MIN(CAST(m.target_message_id AS INTEGER)) AS first_message_id, COUNT(*) AS pending_count
+    FROM message_links m
+    JOIN users u ON u.user_id = m.user_id AND u.topic_id = m.topic_id
+    LEFT JOIN replies r ON r.user_id = m.user_id AND r.topic_id = m.topic_id
+    WHERE m.direction = 'user_to_admin' AND m.target_chat_id = ?
+      AND m.source_chat_id = m.user_id AND m.created_at >= ?
+      AND u.status NOT IN ('closed', 'banned') AND COALESCE(u.topic_state, 'open') = 'open'
+      AND CAST(m.target_message_id AS INTEGER) > COALESCE(r.last_reply, 0)
+    GROUP BY m.user_id, m.topic_id
+  )
+`;
+
+function pendingBindings(groupId) {
+  const since = Date.now() - MESSAGE_LINK_RETENTION_MS;
+  return [String(groupId), since, String(groupId), since];
 }
 
 // 同一 db 绑定在实例生命周期内复用同一 storage 对象，避免每个请求多次闭包实例化
@@ -153,6 +183,39 @@ function buildD1Storage(db) {
       return mapUser(row);
     },
 
+    async countPendingReplies(groupId) {
+      const row = await db.prepare(`${PENDING_REPLIES_SQL} SELECT COUNT(*) AS total FROM pending`)
+        .bind(...pendingBindings(groupId)).first();
+      return Number(row.total);
+    },
+
+    async listPendingReplies(groupId, offset, limit) {
+      // 页码因其他客服刚刚回复而失效时，仍从同一次查询取得真实总数。
+      const { results } = await db.prepare(`${PENDING_REPLIES_SQL},
+        page AS (
+          SELECT * FROM pending ORDER BY waiting_since, user_id LIMIT ? OFFSET ?
+        )
+        SELECT totals.total, p.*, u.first_name, u.last_name, u.username
+        FROM (SELECT COUNT(*) AS total FROM pending) totals
+        LEFT JOIN page p ON 1 = 1
+        LEFT JOIN users u ON u.user_id = p.user_id
+        ORDER BY p.waiting_since, p.user_id
+      `).bind(...pendingBindings(groupId), limit, offset).all();
+      return {
+        total: Number(results[0]?.total ?? 0),
+        users: results.filter(row => row.user_id != null).map(row => ({
+          userId: row.user_id,
+          topicId: row.topic_id,
+          firstName: row.first_name,
+          lastName: row.last_name,
+          username: row.username,
+          waitingSince: Number(row.waiting_since),
+          firstMessageId: String(row.first_message_id),
+          pendingCount: Number(row.pending_count),
+        })),
+      };
+    },
+
     async listBoundTopicUsers(after, limit) {
       const { results } = await db.prepare(`
         SELECT user_id FROM users
@@ -270,6 +333,37 @@ function buildD1Storage(db) {
         link.createdAt ?? now,
         now,
       ).run();
+    },
+
+    // 引用既可能指向本端发出的原消息，也可能指向另一端投递过来的副本。
+    // 只取另一端的消息 ID，禁止以相同消息号匹配到其他用户或已解绑的话题。
+    async resolveReplyTarget({ direction, sourceChatId, targetChatId, topicId, userId, replyId }) {
+      if (direction !== 'user_to_admin' && direction !== 'admin_to_user') return null;
+      if (!Number.isSafeInteger(replyId) || replyId <= 0) return null;
+      const reverse = direction === 'user_to_admin' ? 'admin_to_user' : 'user_to_admin';
+      const since = Date.now() - MESSAGE_LINK_RETENTION_MS;
+      const { results } = await db.prepare(`
+        WITH candidates AS (
+          SELECT target_message_id AS reply_id FROM message_links
+          WHERE direction = ? AND source_chat_id = ? AND source_message_id = ?
+            AND target_chat_id = ? AND topic_id = ? AND user_id = ? AND created_at >= ?
+          UNION ALL
+          SELECT source_message_id AS reply_id FROM message_links
+          WHERE direction = ? AND target_chat_id = ? AND target_message_id = ?
+            AND source_chat_id = ? AND topic_id = ? AND user_id = ? AND created_at >= ?
+        )
+        SELECT reply_id FROM candidates
+        WHERE CAST(reply_id AS INTEGER) > 0
+          AND EXISTS (SELECT 1 FROM users WHERE user_id = ? AND topic_id = ?)
+        LIMIT 2
+      `).bind(
+        direction, String(sourceChatId), String(replyId), String(targetChatId), String(topicId), String(userId), since,
+        reverse, String(sourceChatId), String(replyId), String(targetChatId), String(topicId), String(userId), since,
+        String(userId), String(topicId),
+      ).all();
+      if (results.length !== 1) return null;
+      const targetId = Number(results[0].reply_id);
+      return Number.isSafeInteger(targetId) && targetId > 0 ? targetId : null;
     },
 
     async getMessageLink(direction, sourceChatId, sourceMessageId) {

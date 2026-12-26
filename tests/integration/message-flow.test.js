@@ -5,6 +5,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker from '../../worker.js';
+import { createSQLiteBinding } from '../helpers/sqlite-d1.js';
 import { createMockEnv } from '../helpers/mock-env.js';
 import { createDeliveryStore } from '../../src/storage/delivery-store.js';
 import { ensureMigrations } from '../../src/storage/migrations.js';
@@ -454,6 +455,9 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     const store = createDeliveryStore(env.TG_BOT_DB);
     const key = 'reference:user_to_admin:284:621';
     await expect(store.get(key)).resolves.toMatchObject({ state: 'ready' });
+    const notices = () => telegram.calls.filter(call => call.method === 'sendMessage' && call.body.chat_id === userId)
+      .map(call => call.body.text);
+    expect(notices()).toEqual([expect.stringContaining('消息已排队')]);
 
     const scheduled = async () => {
       const task = createTestCtx();
@@ -462,13 +466,115 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     };
     await scheduled();
     expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(1);
+    expect(notices()).toHaveLength(1);
     rateLimited = false;
     await vi.advanceTimersByTimeAsync(30000);
     await scheduled();
     expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(2);
     await expect(store.get(key)).resolves.toMatchObject({ state: 'done' });
+    expect(notices()).toEqual([expect.stringContaining('消息已排队'), expect.stringContaining('已转交客服')]);
     await expect(createD1Storage(env.TG_BOT_DB).getMessageLink('user_to_admin', userId, 621))
       .resolves.toMatchObject({ targetMessageId: '7221' });
+  });
+
+  it.each([
+    ['补发成功', { ok: true, result: { message_id: 9230 } }, '已送达用户'],
+    ['用户屏蔽机器人', { ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }, '回复未送达'],
+    ['网络结果未知', null, '无法确认回复是否送达'],
+  ])('客服排队回执更新为终态：%s', async (_label, finalResult, text) => {
+    vi.useFakeTimers();
+    let rateLimited = true;
+    const telegram = createTelegramMock({
+      copyMessage: async () => {
+        if (rateLimited) return { ok: false, error_code: 429, parameters: { retry_after: 30 } };
+        if (!finalResult) throw new Error('connection closed');
+        return finalResult;
+      },
+      sendMessage: async () => ({ ok: true, result: { message_id: 9229 } }),
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await seedTopic(env, 375, 777);
+    await send(messageUpdate({
+      chat: { id: Number(SUPERGROUP_ID), type: 'supergroup' },
+      from: { id: ADMIN_ID }, message_thread_id: 777, message_id: 61, text: '客服回复',
+    }, 9901), env, telegram);
+    expect(telegram.calls.find(call => call.method === 'sendMessage')?.body).toMatchObject({
+      reply_parameters: { message_id: 61 }, text: expect.stringContaining('已排队'),
+    });
+
+    rateLimited = false;
+    await vi.advanceTimersByTimeAsync(30000);
+    const { ctx, flush } = createTestCtx();
+    worker.scheduled({ cron: '* * * * *' }, env, ctx);
+    await flush();
+    expect(telegram.calls.find(call => call.method === 'editMessageText')?.body).toMatchObject({
+      chat_id: SUPERGROUP_ID, message_id: 9229, text: expect.stringContaining(text),
+    });
+    expect(telegram.calls.filter(call => call.method === 'sendMessage')).toHaveLength(1);
+    expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(2);
+  });
+
+  it('私聊发送结果未知时只提示核对，避免误导用户重发', async () => {
+    const telegram = createTelegramMock({
+      forwardMessage: async () => { throw new Error('simulated timeout'); },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await preVerify(env, 773);
+    await seedTopic(env, 773, 1773);
+    const { flush } = await send(messageUpdate(privateMessage(773, 811), 9721), env, telegram);
+    await flush();
+    const notices = telegram.calls.filter(call => call.method === 'sendMessage' && call.body.chat_id === 773);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].body.text).toContain('无法确认');
+    expect(notices[0].body.text).not.toMatch(/已转交|请重新发送/);
+    expect(telegram.calls.some(call => call.method === 'copyMessage')).toBe(false);
+  });
+
+  it('排队提示已被删除时在原话题补发终态，不重发客服正文', async () => {
+    vi.useFakeTimers();
+    let limited = true;
+    const telegram = createTelegramMock({
+      copyMessage: async () => limited
+        ? { ok: false, error_code: 429, parameters: { retry_after: 30 } }
+        : { ok: true, result: { message_id: 2085 } },
+      editMessageText: async () => ({ ok: false, error_code: 400, description: 'message to edit not found' }),
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await seedTopic(env, 379, 779);
+    await send(messageUpdate({
+      chat: { id: Number(SUPERGROUP_ID), type: 'supergroup' },
+      from: { id: ADMIN_ID }, message_thread_id: 779, message_id: 64, text: '客服回复',
+    }, 9904), env, telegram);
+    limited = false;
+    await vi.advanceTimersByTimeAsync(30000);
+    const { ctx, flush } = createTestCtx();
+    worker.scheduled({ cron: '* * * * *' }, env, ctx);
+    await flush();
+    const notices = telegram.calls.filter(call => call.method === 'sendMessage');
+    expect(notices).toHaveLength(2);
+    expect(notices[1].body).toMatchObject({
+      message_thread_id: 779, text: expect.stringContaining('已送达用户'),
+      reply_parameters: { message_id: 64 },
+    });
+    expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(2);
+  });
+
+  it('短时间内多条私聊成功送达只发一次转交回执', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await preVerify(env, 673);
+    await seedTopic(env, 673, 973);
+    for (const id of [91, 92]) {
+      const { flush } = await send(messageUpdate(privateMessage(673, id), 9900 + id), env, telegram);
+      await flush();
+    }
+    expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(2);
+    expect(telegram.calls.filter(call => call.method === 'sendMessage'
+      && call.body.chat_id === 673 && call.body.text.includes('已转交客服'))).toHaveLength(1);
   });
 
   it('管理员补发实时核对角色，权限查询限流后仍会核对撤权', async () => {
@@ -599,6 +705,324 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     await seedTopic(env, 900, 972);
     await send(messageUpdate({ ...reply, message_id: 902 }, 9192), env, telegram);
     expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(1);
+  });
+
+  it('待回复从访客投递确认开始，管理指令和排队中的客服回复都不会结清', async () => {
+    vi.useFakeTimers();
+    let limited = true;
+    const telegram = createTelegramMock({
+      copyMessage: async () => limited
+        ? { ok: false, error_code: 429, parameters: { retry_after: 30 } }
+        : { ok: true, result: { message_id: 9227 } },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      await preVerify(env, 903);
+      await seedTopic(env, 903, 1888);
+      async function post(message, id) {
+        const { response, flush } = await send(messageUpdate(message, id), env, telegram);
+        await flush();
+        expect(response.status).toBe(200);
+      }
+      const admin = (text, id) => ({
+        message_id: id, text, message_thread_id: 1888, from: { id: ADMIN_ID },
+        chat: { id: Number(SUPERGROUP_ID), type: 'supergroup' },
+      });
+      await post(privateMessage(903, 401), 40001);
+      await post(admin('/pending', 3400), 40002);
+      await post(admin('/pending@SupportBot 2', 3401), 40004);
+      await post(admin('/rank 2', 3402), 40005);
+      expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(0);
+      await post(admin('客服处理结果', 3403), 40003);
+      const store = createD1Storage(db);
+      expect(await store.countPendingReplies(SUPERGROUP_ID)).toBe(1);
+      expect(telegram.calls.some(call => call.method === 'sendMessage'
+        && call.body.chat_id === SUPERGROUP_ID && call.body.text?.includes('待回复'))).toBe(true);
+      expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(1);
+
+      limited = false;
+      await vi.advanceTimersByTimeAsync(30000);
+      const { ctx, flush } = createTestCtx();
+      worker.scheduled({ cron: '* * * * *' }, env, ctx);
+      await flush();
+      expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(2);
+      expect(await store.countPendingReplies(SUPERGROUP_ID)).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Telegram 返回占位消息编号时保留待回复，也不记录访客的占位投递', async () => {
+    const telegram = createTelegramMock({
+      forwardMessage: async body => ({
+        ok: true, result: { message_id: body.message_id === 682 ? 0 : 1000, message_thread_id: body.message_thread_id },
+      }),
+      copyMessage: async () => ({ ok: true, result: { message_id: 0 } }),
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      const userId = 699;
+      const topic = 1503;
+      await preVerify(env, userId);
+      await seedTopic(env, userId, topic);
+      for (const id of [681, 682]) {
+        const { flush } = await send(messageUpdate(privateMessage(userId, id), 41200 + id), env, telegram);
+        await flush();
+      }
+      const reply = {
+        message_id: 2000, text: '稍后发货', message_thread_id: topic,
+        from: { id: ADMIN_ID }, chat: { id: Number(SUPERGROUP_ID), type: 'supergroup' },
+      };
+      const { flush } = await send(messageUpdate(reply, 43200), env, telegram);
+      await flush();
+      const store = createD1Storage(db);
+      expect(await store.getMessageLink('admin_to_user', SUPERGROUP_ID, 2000)).toBeNull();
+      expect(await store.getMessageLink('user_to_admin', userId, 682)).toBeNull();
+      expect((await store.listPendingReplies(SUPERGROUP_ID, 0, 6)).users).toMatchObject([
+        { userId: '699', firstMessageId: '1000', pendingCount: 1 },
+      ]);
+      expect((await store.getProcessedUpdate(43200)).error_code).toBe('missing_target_message_id');
+      expect(telegram.calls.some(call => call.body.reply_parameters?.message_id === 2000
+        && call.body.text?.includes('无法确认'))).toBe(true);
+      expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('客服引用访客的消息，再由访客引用这条回复，双方都关联对端原消息', async () => {
+    // 群内依次为访客原消息 2xxx、客服回复 6200、访客追问 6201。
+    const telegram = createTelegramMock({
+      copyMessage: async body => ({ ok: true, result: { message_id: body.message_thread_id ? 6201 : 915 } }),
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      const userId = 911;
+      const topicId = 713;
+      await preVerify(env, userId);
+      await seedTopic(env, userId, topicId);
+      const group = { id: Number(SUPERGROUP_ID), type: 'supergroup' };
+      const question = privateMessage(userId, 830, { text: '这个有货吗？' });
+      const { flush } = await send(messageUpdate(question, 9830), env, telegram);
+      await flush();
+      const store = createD1Storage(db);
+      const received = await store.getMessageLink('user_to_admin', userId, 830);
+      const reply = {
+        chat: group, from: { id: ADMIN_ID }, message_thread_id: topicId, message_id: 6200, text: '有的',
+        reply_to_message: { chat: group, message_id: Number(received.targetMessageId), message_thread_id: topicId },
+      };
+      await send(messageUpdate(reply, 9831), env, telegram);
+      const firstCopy = telegram.calls.find(call => call.method === 'copyMessage');
+      expect(firstCopy.body).toMatchObject({
+        chat_id: userId, message_id: 6200,
+        reply_parameters: { message_id: 830, allow_sending_without_reply: true },
+      });
+      expect(firstCopy.body.message_thread_id).toBeUndefined();
+      const answer = await store.getMessageLink('admin_to_user', SUPERGROUP_ID, 6200);
+      expect(await store.countPendingReplies(SUPERGROUP_ID)).toBe(0);
+      const followup = privateMessage(userId, 831, {
+        text: '可以明天发货吗？',
+        reply_to_message: { chat: question.chat, message_id: Number(answer.targetMessageId) },
+      });
+      await send(messageUpdate(followup, 9832), env, telegram);
+      const copies = telegram.calls.filter(call => call.method === 'copyMessage');
+      expect(copies).toHaveLength(2);
+      expect(copies[1].body).toMatchObject({
+        chat_id: SUPERGROUP_ID, message_thread_id: topicId, message_id: 831,
+        reply_parameters: { message_id: 6200, allow_sending_without_reply: true },
+      });
+      expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(1);
+      expect(await store.countPendingReplies(SUPERGROUP_ID)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([
+    ['原消息已删除', { ok: false, error_code: 400, description: 'Bad Request: message to be replied not found' }, 2],
+    ['发送超时', null, 1],
+  ])('引用目标异常：%s', async (_label, rejection, attempts) => {
+    const telegram = createTelegramMock({
+      copyMessage: async body => {
+        if (!body.reply_parameters) return { ok: true, result: { message_id: 5375 } };
+        if (!rejection) throw new Error('connection lost after sending');
+        return rejection;
+      },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      await ensureMigrations(db);
+      const storage = createD1Storage(db);
+      await storage.upsertUser({ userId: 384, topicId: 776 });
+      await storage.saveMessageLink({
+        direction: 'admin_to_user', sourceChatId: SUPERGROUP_ID, sourceMessageId: 365,
+        targetChatId: 384, targetMessageId: 463, topicId: 776, userId: 384,
+      });
+      const group = { id: Number(SUPERGROUP_ID), type: 'supergroup' };
+      await send(messageUpdate({
+        chat: group, from: { id: ADMIN_ID }, message_thread_id: 776, message_id: 366,
+        text: '补充回复', reply_to_message: { chat: group, message_id: 365 },
+      }, 7366), env, telegram);
+      const calls = telegram.calls.filter(call => call.method === 'copyMessage');
+      expect(calls).toHaveLength(attempts);
+      expect(calls[0].body.reply_parameters?.message_id).toBe(463);
+      if (rejection) expect(calls[1].body.reply_parameters).toBeUndefined();
+      const link = await storage.getMessageLink('admin_to_user', SUPERGROUP_ID, 366);
+      expect(link?.targetMessageId ?? null).toBe(rejection ? '5375' : null);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('后台引用查询失败时仍按原路径发送，且不携带外部引用或引文内容', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await ensureMigrations(env.TG_BOT_DB);
+    const storage = createD1Storage(env.TG_BOT_DB);
+    const lookup = vi.spyOn(storage, 'resolveReplyTarget').mockRejectedValue(new Error('lookup interrupted'));
+    await seedTopic(env, 545, 936);
+    const group = { id: Number(SUPERGROUP_ID), type: 'supergroup' };
+    for (const [index, thread] of [936, 937].entries()) {
+      await send(messageUpdate({
+        chat: group, from: { id: ADMIN_ID }, message_thread_id: 936, message_id: 8301 + index,
+        text: '业务消息', quote: { text: '群内机密', position: 0 },
+        reply_to_message: { chat: group, message_id: 34, message_thread_id: thread },
+      }, 8401 + index), env, telegram);
+    }
+    const copies = telegram.calls.filter(call => call.method === 'copyMessage');
+    expect(copies).toHaveLength(2);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    for (const call of copies) {
+      expect(call.body.reply_parameters).toBeUndefined();
+      expect(JSON.stringify(call.body)).not.toContain('群内机密');
+    }
+  });
+
+  it('访客在验证前回复自己前一条消息，回放只保留编号并在前一条送达后解析', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      const userId = 741;
+      const question = privateMessage(userId, 810, { text: '先发这一条' });
+      await send(messageUpdate(question, 11810), env, telegram);
+      await send(messageUpdate(privateMessage(userId, 811, {
+        reply_to_message: question, text: '补充说明',
+      }), 11811), env, telegram);
+      const card = telegram.calls.find(c => c.method === 'sendMessage' && c.body.reply_markup);
+      const [, verifyId] = card.body.reply_markup.inline_keyboard[0][0].callback_data.split(':');
+      const challenge = JSON.parse(await env.TOPIC_MAP.get(`chal:${verifyId}`));
+      expect(challenge.pending_ids).toEqual([810, 811]);
+      const quotes = await env.TOPIC_MAP.get(`pending_quotes:${userId}`, { type: 'json' });
+      expect(quotes).toEqual([{ id: 811, replyId: 810 }]);
+      expect(JSON.stringify(challenge)).not.toContain(question.text);
+      const { flush } = await send({
+        update_id: 11812,
+        callback_query: {
+          id: 'replay-reply', data: `verify:${verifyId}:${challenge.answerIndex}`,
+          from: question.from, message: { message_id: 812, chat: question.chat, text: card.body.text },
+        },
+      }, env, telegram);
+      await flush();
+      const store = createD1Storage(db);
+      const parent = await store.getMessageLink('user_to_admin', userId, 810);
+      const reply = telegram.calls.find(c => c.method === 'copyMessage');
+      expect(reply?.body).toMatchObject({
+        message_id: 811, message_thread_id: 88,
+        reply_parameters: { message_id: Number(parent.targetMessageId) },
+      });
+      expect((await store.listPendingReplies(SUPERGROUP_ID, 0, 6)).users[0].pendingCount).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('限流后的引用重试只保存消息编号并在实际补发时重新匹配绑定', async () => {
+    vi.useFakeTimers();
+    let limited = true;
+    const telegram = createTelegramMock({
+      copyMessage: async () => limited
+        ? { ok: false, error_code: 429, parameters: { retry_after: 30 } }
+        : { ok: true, result: { message_id: 9019 } },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      await ensureMigrations(db);
+      const store = createD1Storage(db);
+      await store.upsertUser({ userId: 557, topicId: 925 });
+      const original = {
+        direction: 'user_to_admin', sourceChatId: 557, sourceMessageId: 116, targetChatId: SUPERGROUP_ID,
+        targetMessageId: 2911, userId: 557, topicId: 925,
+      };
+      await store.saveMessageLink(original);
+      const group = { id: Number(SUPERGROUP_ID), type: 'supergroup' };
+      await send(messageUpdate({
+        chat: group, from: { id: ADMIN_ID }, message_thread_id: 925, message_id: 2920, text: '补发回复内容',
+        reply_to_message: { chat: group, message_id: 2911, text: '被引用的隐私文本' },
+      }, 98920), env, telegram);
+      const queued = await createDeliveryStore(db).get(`reference:admin_to_user:${SUPERGROUP_ID}:2920`);
+      expect(JSON.parse(queued.pending)['2920'].replyId).toBe(2911);
+      expect(JSON.stringify(queued)).not.toMatch(/补发回复内容|被引用的隐私文本/);
+      expect(await store.countPendingReplies(SUPERGROUP_ID)).toBe(1);
+      limited = false;
+      await vi.advanceTimersByTimeAsync(30000);
+      const { ctx, flush } = createTestCtx();
+      worker.scheduled({ cron: '* * * * *' }, env, ctx);
+      await flush();
+      const copies = telegram.calls.filter(call => call.method === 'copyMessage');
+      expect(copies.map(call => call.body.reply_parameters?.message_id)).toEqual([116, 116]);
+      expect(await store.countPendingReplies(SUPERGROUP_ID)).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('旧话题、跨群和过期映射均回退普通转发，不泄露其他会话的消息 ID', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      await ensureMigrations(db);
+      const store = createD1Storage(db);
+      await preVerify(env, 543);
+      await seedTopic(env, 543, 1772);
+      for (const [id, uid, topic, group, age] of [
+        [101, 543, 1771, SUPERGROUP_ID, 1],
+        [102, 544, 1772, SUPERGROUP_ID, 1],
+        [103, 543, 1772, '-1005678987654', 1],
+        [104, 543, 1772, SUPERGROUP_ID, 31],
+        [105, 543, 1772, SUPERGROUP_ID, 1],
+        [106, 543, 1772, SUPERGROUP_ID, 1],
+      ]) {
+        await store.saveMessageLink({
+          direction: 'admin_to_user', sourceChatId: group, sourceMessageId: 9970 + id,
+          targetChatId: 543, targetMessageId: id, topicId: topic, userId: uid,
+          createdAt: Date.now() - age * 86400000,
+        });
+        const inbound = privateMessage(543, 700 + id, {
+          reply_to_message: { message_id: id, chat: { id: id === 105 ? 999 : 543 } },
+        });
+        if (id === 106) inbound.reply_to_message.message_id = 9999;
+        await send(messageUpdate(inbound, 40000 + id), env, telegram);
+      }
+      expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(6);
+      expect(telegram.calls.some(call => call.method === 'copyMessage')).toBe(false);
+    } finally {
+      db.close();
+    }
   });
 
   it('管理员在话题内回复 → copyMessage 直达用户并落 admin_to_user 映射', async () => {
@@ -810,6 +1234,96 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     expect(telegram.calls.filter(c => c.method === 'forwardMessage')).toHaveLength(1);
   });
 
+  it('Turnstile 复用有效验证卡，保留后续消息并在过期后创建新卡', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv({
+      TURNSTILE_SITE_KEY: 'test-site-key',
+      TURNSTILE_SECRET_KEY: 'test-secret',
+      VERIFICATION_PAGE_URL: 'https://gw.example.workers.dev',
+    });
+    const userId = 1873;
+    await send(messageUpdate(privateMessage(userId, 40), 87040), env, telegram);
+    const card = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
+    const cards = () => telegram.calls.filter(call => call.body.reply_markup?.inline_keyboard);
+    expect(card).toMatch(/^turnstile:/);
+    await send(messageUpdate(privateMessage(userId, 41, {
+      reply_to_message: { message_id: 40, chat: { id: userId }, text: '仅保留编号' },
+    }), 87041), env, telegram);
+    expect(cards()).toHaveLength(1);
+    expect(cards()[0].body.text).toContain('仅暂存最近 10 条消息');
+    expect(await env.TOPIC_MAP.get(`user_challenge:${userId}`)).toBe(card);
+    await expect(env.TOPIC_MAP.get(`pending_turnstile:${userId}`, { type: 'json' })).resolves.toEqual([40, 41]);
+    await expect(env.TOPIC_MAP.get(`pending_quotes:${userId}`, { type: 'json' }))
+      .resolves.toEqual([{ id: 41, replyId: 40 }]);
+
+    await env.TOPIC_MAP.delete(`turnstile_code:${card.split(':')[1]}`);
+    await send(messageUpdate(privateMessage(userId, 42), 87042), env, telegram);
+    expect(cards()).toHaveLength(2);
+    expect(await env.TOPIC_MAP.get(`user_challenge:${userId}`)).not.toBe(card);
+    await expect(env.TOPIC_MAP.get(`pending_turnstile:${userId}`, { type: 'json' })).resolves.toEqual([40, 41, 42]);
+  });
+
+  it('并发私聊复用一张验证卡，网页通过后按实际结果汇总成功和限流中的消息', async () => {
+    const telegram = createTelegramMock({
+      deleteMessage: async () => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return { ok: true, result: true };
+      },
+      forwardMessage: async body => body.message_id === 42
+        ? { ok: false, error_code: 429, parameters: { retry_after: 60 } }
+        : { ok: true, result: { message_id: 720, message_thread_id: body.message_thread_id } },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv({
+      TURNSTILE_SITE_KEY: 'test-site-key', TURNSTILE_SECRET_KEY: 'test-secret',
+      VERIFICATION_PAGE_URL: 'https://worker.test',
+    });
+    const userId = 1877;
+    await Promise.all([41, 42].map(id => send(
+      messageUpdate(privateMessage(userId, id), 87600 + id), env, telegram,
+    )));
+    const cards = telegram.calls.filter(call => call.body.reply_markup?.inline_keyboard);
+    expect(cards).toHaveLength(1);
+    const url = new URL(cards[0].body.reply_markup.inline_keyboard[0][0].url);
+    const { ctx, flush } = createTestCtx();
+    const response = await worker.fetch(new Request('https://worker.test/verify-callback', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'mock-token', userId, code: url.searchParams.get('code') }),
+    }), env, ctx);
+    expect(await response.json()).toEqual({ success: true, pendingCount: 2 });
+    await flush();
+    const notices = telegram.calls.filter(call => call.method === 'sendMessage' && call.body.chat_id === userId);
+    expect(notices.map(call => call.body.text)).toEqual([
+      expect.stringContaining('人机验证'),
+      expect.stringMatching(/验证成功[\s\S]*已排队/),
+      expect.stringMatching(/<b>1<[/]b> 条消息已转交客服[\s\S]*<b>1<[/]b> 条消息已排队/),
+    ]);
+    expect(telegram.calls.filter(call => call.method === 'forwardMessage').map(call => call.body.message_id))
+      .toEqual([41, 42]);
+  });
+
+  it('Turnstile 验证卡不属于当前发件人时换新卡，/start 不会进入待投递列表', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv({
+      TURNSTILE_SITE_KEY: 'test-key', TURNSTILE_SECRET_KEY: 'test-secret',
+      VERIFICATION_PAGE_URL: 'https://worker.test',
+    });
+    const userId = 1878;
+    await env.TOPIC_MAP.put('user_challenge:1878', 'turnstile:another-user');
+    await env.TOPIC_MAP.put('turnstile_code:another-user', '1879');
+    for (const id of [701, 702]) {
+      await send(messageUpdate(privateMessage(userId, id, { text: '/start' }), 87800 + id), env, telegram);
+    }
+    const cards = telegram.calls.filter(call => call.body.reply_markup?.inline_keyboard);
+    expect(cards).toHaveLength(1);
+    expect(cards[0].body.reply_markup.inline_keyboard[0][0].url).not.toContain('another-user');
+    expect(await env.TOPIC_MAP.get('pending_turnstile:1878')).toBeNull();
+    expect(telegram.calls.some(call => call.body.text?.includes('上方的验证卡'))).toBe(true);
+  });
+
   it('验证页与回调响应禁用缓存（单次链接防缓存误判）', async () => {
     const telegram = createTelegramMock();
     vi.stubGlobal('fetch', telegram.fetchImpl);
@@ -817,6 +1331,7 @@ describe('主消息链路（worker.fetch 全链路）', () => {
       TURNSTILE_SITE_KEY: '0x4AAAAAAA-test',
       TURNSTILE_SECRET_KEY: 'test-secret',
       VERIFICATION_PAGE_URL: 'https://gw.example.workers.dev',
+      BOT_USERNAME: '@ExampleSupportBot',
     });
 
     // GET /verify 页面
@@ -827,6 +1342,7 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     );
     expect(pageRes.status).toBe(200);
     expect(pageRes.headers.get('Cache-Control')).toBe('no-store');
+    expect(await pageRes.text()).toContain('href="https://t.me/ExampleSupportBot"');
 
     // 缺参的 /verify 错误页
     const errRes = await worker.fetch(
@@ -835,6 +1351,7 @@ describe('主消息链路（worker.fetch 全链路）', () => {
       { waitUntil() {} },
     );
     expect(errRes.headers.get('Cache-Control')).toBe('no-store');
+    expect(await errRes.text()).toContain('href="https://t.me/ExampleSupportBot"');
 
     // POST /verify-callback 的 JSON 响应（非法 JSON → 400）
     const cbRes = await worker.fetch(
@@ -965,8 +1482,8 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     // 第 5 条：重试计数超过上限（4 > 3），暂停转发并提示
     await send(messageUpdate(privateMessage(userId, 804, { text: '消息-4' }), 9204), env, telegram);
     expect(telegram.calls.filter(c => c.method === 'forwardMessage')).toHaveLength(4);
-    const notice = telegram.calls.find(c => c.method === 'sendMessage' && c.body.chat_id === userId);
-    expect(notice.body.text).toContain('暂时无法接收');
+    expect(telegram.calls.some(c => c.method === 'sendMessage'
+      && c.body.chat_id === userId && c.body.text.includes('暂时无法接收'))).toBe(true);
     // 计数器被清除，后续可重试
     expect(await env.TOPIC_MAP.get(`retry:${userId}`)).toBe(null);
   });
@@ -1008,6 +1525,7 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     await send(messageUpdate(privateMessage(userId, 702, { text: '/cancel' }), 9602), env, telegram);
 
     expect(telegram.calls.filter(c => c.method === 'forwardMessage')).toHaveLength(0);
+    expect(telegram.calls.some(c => c.body.chat_id === userId && c.body.text.includes('直接发送消息'))).toBe(true);
     // 未验证用户发 /start 仍触发验证流程（不转发但下发验证）
     const freshEnv = createMockEnv();
     const newUserId = 778;
@@ -1103,6 +1621,12 @@ describe('主消息链路（worker.fetch 全链路）', () => {
       && String(c.body.chat_id) === String(env.SUPERGROUP_ID)
       && String(c.body.text || '').includes('转发完全失败'));
     expect(alert).toBeTruthy();
+    const notices = telegram.calls.filter(call => call.method === 'sendMessage' && call.body.chat_id === userId);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].body).toMatchObject({
+      reply_parameters: { message_id: 802 }, text: expect.stringContaining('未送达'),
+    });
+    expect(notices[0].body.text).not.toContain('已转交');
   });
 
   it('scheduled 失败被捕获记录而非产生未处理拒绝', async () => {

@@ -23,7 +23,7 @@ Telegram Private Chat Gateway securely routes bot private chats into Telegram Fo
 
 | Capability | Description |
 |------------|-------------|
-| Two-way conversations | Private messages enter a dedicated Forum Topic; administrator replies return to the correct user |
+| Two-way conversations | Private chats have dedicated topics and support native replies to mapped messages in both directions |
 | Secure Webhook | Validates the Telegram Secret Token, JSON Content-Type, and a 1 MiB request-body limit |
 | Idempotent processing | Each Telegram Update is processed once, with explicit retryable failure state |
 | Human verification | Supports Cloudflare Turnstile and a local question set when Turnstile is not configured |
@@ -88,6 +88,7 @@ pnpm run build:single
 | Binding `TOPIC_MAP` | **KV Namespace** |
 | Binding `TG_BOT_DB` | **D1 Database** (not a Text variable) |
 | Secrets `BOT_TOKEN` / `WEBHOOK_SECRET` | Secrets; webhook secret ≥ 32 bytes |
+| Text `BOT_USERNAME` | Optional bot username (e.g. `ExampleSupportBot`) for a direct link back to the bot chat after verification |
 | Text `SUPERGROUP_ID` | Must start with `-100` |
 | Text `OWNER_IDS` | Recovery owners; strongly recommended |
 | Cron | Recommended: `* * * * *` for delivery retries and `0 3 * * *` for retention |
@@ -129,14 +130,19 @@ In the supergroup (sender must be group creator/admin, `ADMIN_IDS`, or `OWNER_ID
 | `/menu` | Button home (recommended) |
 | `/sysinfo` | System pages: overview / storage / errors / today / activity |
 | `/stats` | Today stats (CST day boundary, vs yesterday, 7-day sparkline + peak days, heat) |
+| `/pending` | See the oldest unanswered conversations first. Select a name to jump to the first unanswered message. The count is also available in `/menu`. |
 | `/rank` | Today active ranking + CST hourly heat; open user panel from buttons |
 | `/find query` | Find by UID / username / name |
-| `/notes query` | Search admin notes |
+| `/notes` · `/notes keyword` · `/notes uid:123456` | List notes, search note text, or look up an exact user ID |
 | `/panel` `/info` | In-user topic: action panel and profile |
 | `/note query` | In-user topic: write / view notes |
 | `/ban` `/close` `/reset` | Require confirmation; also mute / open / trust, etc. |
 | `/cleanup` | Clean up invalid topics (requires confirmation) |
 | `/synccommands` | Owner-only: register Bot slash command menu |
+
+Use Telegram’s Reply action in either chat to keep the original message in context. If there is no matching message in the current topic, the gateway delivers the new message without a reply. The pending list and replies use the last 30 days of confirmed message links.
+
+Queued messages are retried automatically. A handoff receipt confirms delivery to the support topic. When a queued staff reply finishes, the gateway updates its original receipt.
 
 Stats and heat use **China time CST (UTC+8)**. End users only get `/start`, `/help`, and the verification flow.
 

@@ -59,7 +59,7 @@ describe('createApp', () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.ok).toBe(true);
-    expect(body.schemaVersion).toBe(2);
+    expect(body.schemaVersion).toBe(3);
   });
 
   it('Webhook 自动迁移后接受消息更新', async () => {
@@ -74,7 +74,7 @@ describe('createApp', () => {
       body: JSON.stringify({ update_id: 88, message: { chat: { type: 'private', id: 7 } } }),
     }), env, { waitUntil() {} });
     expect(response.status).toBe(200);
-    expect(env.TG_BOT_DB._table('schema_migrations').at(-1).version).toBe(2);
+    expect(env.TG_BOT_DB._table('schema_migrations').at(-1).version).toBe(3);
   });
 
   it('缺少 SUPERGROUP_ID 时错误附带运行时在位诊断', async () => {

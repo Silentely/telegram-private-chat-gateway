@@ -39,6 +39,15 @@ export function createDeliveryStore(db) {
       return db.prepare('SELECT * FROM delivery_jobs WHERE job_key = ?').bind(key).first();
     },
 
+    async setReceiptMessage(key, messageId) {
+      return db.prepare(`
+        UPDATE delivery_jobs
+        SET destination = json_set(destination, '$.receiptMessageId', ?)
+        WHERE job_key = ? AND kind = 'reference'
+        RETURNING state, error_code, json_extract(destination, '$.deliveryStatus') AS delivery_status
+      `).bind(messageId, key).first();
+    },
+
     async due(now, limit = 10) {
       const { results } = await db.prepare(`
         SELECT job_key FROM delivery_jobs
@@ -82,12 +91,17 @@ export function createDeliveryStore(db) {
       const terminal = result.status === 'delivered' ? 'done' : 'failed';
       const update = await db.prepare(`
         UPDATE delivery_jobs
-        SET last_failed = CASE WHEN ? = 'failed' THEN inflight ELSE last_failed END,
+        SET destination = CASE WHEN kind = 'reference' THEN json_set(destination, '$.deliveryStatus', ?)
+              ELSE destination END,
+            last_failed = CASE WHEN ? = 'failed' THEN inflight ELSE last_failed END,
             error_code = CASE WHEN ? = 'failed' THEN ? WHEN last_failed IS NOT NULL THEN error_code END,
             inflight = NULL, claimed_at = NULL, updated_at = ?, attempts = 0,
             due_at = pending_due_at, state = CASE WHEN pending = '{}' THEN ? ELSE 'ready' END
         WHERE job_key = ? AND state = 'running' AND claimed_at = ?
-      `).bind(terminal, terminal, result.code ?? null, now, terminal, job.key, job.claimedAt).run();
+      `).bind(
+        result.status === 'retryable' ? 'failed' : result.status, terminal, terminal, result.code ?? null,
+        now, terminal, job.key, job.claimedAt,
+      ).run();
       return update.meta?.changes ? terminal : 'skipped';
     },
 

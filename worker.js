@@ -19,7 +19,7 @@ import { normalizeEnv, validateBaseEnv } from './src/config.js';
 import { createDeliveryStore } from './src/storage/delivery-store.js';
 import { createDeliveryRunner } from './src/delivery-runner.js';
 import { createTopicBinding } from './src/topic-binding.js';
-import { createMessageDelivery, deliveryFailure, updateDeliveryResult } from './src/message-delivery.js';
+import { createMessageDelivery, deliveryFailure, sourceReplyId, updateDeliveryResult } from './src/message-delivery.js';
 import { createMediaGroupModule } from './src/media-group.js';
 import { createSpamModule } from './src/spam.js';
 import { bumpDailyStat } from './src/daily-stats.js';
@@ -93,7 +93,7 @@ const CONFIG = {
 };
 
 /** 网关版本（展示于 /sysinfo） */
-const GATEWAY_VERSION = '1.4.2';
+const GATEWAY_VERSION = '1.4.3';
 
 /** 话题占位标题：资料缺失时建话题的兜底名称，出现即视为需要修复 */
 const TOPIC_TITLE_PLACEHOLDER = 'User';
@@ -219,7 +219,7 @@ const mediaGroup = createMediaGroupModule({
 
 const deliveryRunner = createDeliveryRunner({
   deliver: deliverQueuedMessage,
-  onFailure: notifyQueuedDeliveryFailure,
+  onOutcome: notifyQueuedDeliveryOutcome,
   logger: Logger,
 });
 
@@ -699,7 +699,7 @@ async function resetUserVerificationAndRequireReverify(env, { userId, userKey, o
   Logger.info('verification_reset_due_to_topic_loss', {
     userId,
     oldThreadId,
-    pendingMsgId,
+    pendingMsgId: pendingMsgId?.id ?? pendingMsgId,
     reason
   });
 
@@ -820,6 +820,7 @@ const legacyApp = {
           return new Response(renderVerifyErrorPage({
             message: VERIFY_COPY.pageErrorMissingParams.message,
             hint,
+            botUsername: env.BOT_USERNAME,
           }), {
             headers: {
               'Content-Type': 'text/html; charset=utf-8',
@@ -856,6 +857,7 @@ const legacyApp = {
           code,
           userId,
           workerUrl,
+          botUsername: env.BOT_USERNAME,
           // 过期提示分钟数对齐 TURNSTILE_VERIFY_TTL，避免页面文案与后端有效期漂移
           verifyExpireMinutes: CONFIG.TURNSTILE_VERIFY_TTL / 60,
         }),
@@ -963,29 +965,26 @@ const legacyApp = {
         // 删除验证消息（去掉带按钮的验证卡片）
         const verifyMsgId = await env.TOPIC_MAP.get(`turnstile_msg:${code}`);
         ctx.waitUntil((async () => {
-          if (verifyMsgId) {
-            try {
-              await tgCall(normalizedEnv, "deleteMessage", {
-                chat_id: Number(userId),
-                message_id: parseInt(verifyMsgId, 10)
-              });
-            } catch (e) {
-              // 消息可能已被删除，忽略
-            }
-            await env.TOPIC_MAP.delete(`turnstile_msg:${code}`);
+          // 先告知验证状态，再发送投递汇总，避免“已转交”之后又显示“已排队”。
+          try {
+            await tgCall(normalizedEnv, 'sendMessage', {
+              chat_id: Number(userId),
+              text: pending.length ? VERIFY_COPY.successBodyWithPending : VERIFY_COPY.successBody,
+              parse_mode: 'HTML',
+            });
+          } finally {
+            if (pending.length) await verificationModule.forwardPendingMessages(userId, pending, normalizedEnv);
           }
-          await tgCall(normalizedEnv, "sendMessage", {
-            chat_id: Number(userId),
-            text: VERIFY_COPY.successBody,
-            parse_mode: "HTML",
-          });
-        })());
-
-        if (pending.length) {
-          ctx.waitUntil(verificationModule.forwardPendingMessages(userId, pending, normalizedEnv)
-            .catch(error => Logger.error('pending_turnstile_forward_failed', error, { userId })));
-          await env.TOPIC_MAP.delete(pendingKey);
+        })().catch(error => Logger.error('turnstile_feedback_failed', error, { userId })));
+        if (verifyMsgId) {
+          ctx.waitUntil((async () => {
+            await tgCall(normalizedEnv, 'deleteMessage', {
+              chat_id: Number(userId), message_id: Number(verifyMsgId),
+            });
+            await env.TOPIC_MAP.delete(`turnstile_msg:${code}`);
+          })().catch(error => Logger.warn('turnstile_card_cleanup_failed', { userId, error: error?.message })));
         }
+        if (pendingIdsStr) await env.TOPIC_MAP.delete(pendingKey);
         return verifyJsonResponse({ success: true, pendingCount: pending.length });
       } catch (e) {
         Logger.error('verify_callback_error', e);
@@ -1058,7 +1057,13 @@ const legacyApp = {
             return new Response("OK");
           }
         }
-        return updateDeliveryResult(await handlePrivateMessage(msg, normalizedEnv, ctx));
+        const outcome = await handlePrivateMessage(msg, normalizedEnv, ctx);
+        if (outcome?.status && !(msg.media_group_id && outcome.status === 'queued')) {
+          const notice = notifyPrivateDelivery(normalizedEnv, msg.chat.id, msg.message_id, outcome);
+          if (ctx?.waitUntil) ctx.waitUntil(notice);
+          else await notice;
+        }
+        return updateDeliveryResult(outcome);
       } catch (e) {
         // 私聊路径失败返回 200 且不抛错是刻意设计：Telegram 对 5xx 重试会导致
         // 同一条用户消息被重复转发（转发无幂等）。可重试标记机制仅用于
@@ -1114,7 +1119,8 @@ const legacyApp = {
 async function sendHourlyNotice(env, userId, kvKey, text) {
   try {
     if (await env.TOPIC_MAP.get(kvKey)) return false;
-    await tgCall(env, 'sendMessage', { chat_id: userId, text });
+    const response = await tgCall(env, 'sendMessage', { chat_id: userId, text });
+    if (!response.ok) return false;
     await env.TOPIC_MAP.put(kvKey, '1', { expirationTtl: HOURLY_NOTICE_TTL_SECONDS });
     return true;
   } catch (e) {
@@ -1141,10 +1147,11 @@ async function handlePrivateMessage(msg, env, ctx) {
   // 放在限流检查之后：被限流的消息不会进入验证/转发链路，无需触发 KV 写
   await saveUserProfileSnapshot(env, userId, msg.from);
 
-  // 拦截普通用户发送的指令（/help 已在入口处理；/start 及深链参数走验证/无操作流程）。
+  // 拦截普通用户发送的指令（/help 已在入口处理；/start 及深链参数进入验证或欢迎流程）。
   // 已知管理指令与未知指令都给一次性（每小时节流）友好提示，避免用户误发后毫无反馈
   const privateCommand = removeCommandBotSuffix((msg.text || '').trim());
-  if (msg.text && msg.text.startsWith("/") && !/^\/start(\s|$)/i.test(privateCommand)) {
+  const isStart = /^\/start(\s|$)/i.test(privateCommand);
+  if (msg.text && msg.text.startsWith("/") && !isStart) {
     if (isAdminCommandText(privateCommand)) {
       await sendHourlyNotice(env, userId, noticeKey.cmdHint(userId), USER_COPY.adminCommandHint);
     } else {
@@ -1207,10 +1214,14 @@ async function handlePrivateMessage(msg, env, ctx) {
   if (policyResult.action === 'require_verification') {
     // /start 及其深链参数（/start payload）不进入待转发队列：
     // 验证通过后不把指令文本转发给管理员
-    const isStart = msg.text && /^\/start(\s|$)/i.test(removeCommandBotSuffix(msg.text.trim()));
-    const pendingMsgId = isStart ? null : msg.message_id;
+    const pendingMsgId = isStart ? null : pendingReference(msg);
     const accepted = await verificationModule.sendVerificationChallenge(userId, env, pendingMsgId, msg.from);
     return accepted ? undefined : { status: 'failed', code: 'verification_rate_limited' };
+  }
+
+  if (isStart) {
+    await tgCall(env, 'sendMessage', { chat_id: userId, text: VERIFY_COPY.startVerified });
+    return;
   }
 
   if (policyResult.autoReply) {
@@ -1222,10 +1233,6 @@ async function handlePrivateMessage(msg, env, ctx) {
     }
   }
   if (policyResult.action === 'auto_reply_only') return;
-
-  // 已验证用户发送 /start（含深链参数）或 /cancel 视为无操作命令，不转发到管理话题（未验证用户不会走到这里）
-  const commandText = removeCommandBotSuffix((msg.text || '').trim());
-  if (/^\/start(\s|$)/i.test(commandText) || commandText === '/cancel') return;
 
   // 入站统计异步写入：不阻塞用户可见的转发链路（KV 读改写约几十毫秒）
   if (ctx?.waitUntil) {
@@ -1251,7 +1258,7 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
   // 并发兜底：如果已被标记为需要重新验证，直接发起验证并暂停转发/建话题
   if (needsVerify) {
     if (fromQueue) return { status: 'retryable', code: 'verification_not_visible', retryAfter: 60 };
-    const accepted = await verificationModule.sendVerificationChallenge(userId, env, msg.message_id || null, msg.from);
+    const accepted = await verificationModule.sendVerificationChallenge(userId, env, pendingReference(msg), msg.from);
     return accepted ? { status: 'deferred' } : { status: 'failed', code: 'verification_rate_limited' };
   }
 
@@ -1307,12 +1314,9 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
         userId,
         userKey: key,
         oldThreadId: rec.thread_id,
-        pendingMsgId: msg.message_id,
+        pendingMsgId: pendingReference(msg),
         reason: `health_check:${healthResult.status}`
       });
-      if (result.status === 'failed') {
-        await tgCall(env, 'sendMessage', { chat_id: userId, text: VERIFY_COPY.pendingSendFailed });
-      }
       return result;
     }
   }
@@ -1324,9 +1328,6 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
   const destination = { direction: 'user_to_admin', targetChatId: env.SUPERGROUP_ID, topicId: rec.thread_id, userId };
   if (msg.media_group_id) return mediaGroup.handleMediaGroup(msg, env, ctx, destination);
   const result = await executeMessageForward(msg, userId, rec.thread_id, env, { fromQueue });
-  if (result.code === 'topic_binding_changed' && !fromQueue) {
-    await tgCall(env, 'sendMessage', { chat_id: userId, text: VERIFY_COPY.pendingSendFailed });
-  }
   return fromQueue ? result : trackDeliveryResult(env, msg, destination, result);
 }
 
@@ -1398,6 +1399,17 @@ async function checkThreadHealth(threadId, env, { userId, retryKey }) {
  * 执行消息转发 — forwardMessage → copyMessage 降级 + 重定向检测
  */
 async function executeMessageForward(msg, userId, threadId, env, { fromQueue = false } = {}) {
+  // forwardMessage 没有 reply_parameters。只有已确认目标的回复才走非转发式复制。
+  const link = { direction: 'user_to_admin', message: msg, targetChatId: env.SUPERGROUP_ID, topicId: threadId, userId };
+  const replyId = await messageDelivery.resolveReply(env, link);
+  if (replyId) {
+    const copied = await messageDelivery.copy(env, link, replyId);
+    if (copied.response && isTopicMissingOrDeleted(copied.response.description)) {
+      return handleForwardFailure(copied.response, msg, userId, threadId, env, { fromQueue });
+    }
+    return { ...copied, method: 'copyMessage' };
+  }
+
   const res = await tgCall(env, "forwardMessage", {
     chat_id: env.SUPERGROUP_ID,
     from_chat_id: userId,
@@ -1421,14 +1433,7 @@ async function executeMessageForward(msg, userId, threadId, env, { fromQueue = f
     return handleForwardFailure(res, msg, userId, threadId, env, { fromQueue });
   }
 
-  return messageDelivery.confirm(env, {
-    direction: 'user_to_admin',
-    message: msg,
-    targetChatId: env.SUPERGROUP_ID,
-    targetMessageId: res.result?.message_id,
-    topicId: threadId,
-    userId,
-  });
+  return messageDelivery.confirm(env, { ...link, targetMessageId: res.result?.message_id });
 }
 
 /**
@@ -1455,7 +1460,7 @@ async function handleForwardRedirect(res, msg, userId, threadId, env, { fromQueu
     userId,
     userKey: `user:${userId}`,
     oldThreadId: threadId,
-    pendingMsgId: msg.message_id,
+    pendingMsgId: pendingReference(msg),
     reason: 'forward_redirected_to_general',
   });
 }
@@ -1498,17 +1503,14 @@ async function handleForwardFailure(res, msg, userId, threadId, env, { fromQueue
       userId,
       userKey: `user:${userId}`,
       oldThreadId: threadId,
-      pendingMsgId: msg.message_id,
+      pendingMsgId: pendingReference(msg),
       reason: 'forward_failed_topic_missing',
     });
   }
 
   const failure = deliveryFailure(res);
   if (failure.status !== 'failed') return failure;
-  if (failure.code === 'chat_not_found' || desc.includes('not enough rights')) {
-    await tgCall(env, 'sendMessage', { chat_id: userId, text: USER_COPY.systemBusy });
-    return failure;
-  }
+  if (failure.code === 'chat_not_found' || desc.includes('not enough rights')) return failure;
 
   Logger.warn('forward_fallback_to_copy', { userId, threadId, originalError: res.description });
   const copied = await messageDelivery.copy(env, {
@@ -1632,6 +1634,10 @@ async function _handleAdminReplyInner(msg, env, ctx) {
     await adminHandlers.handleRankCommand(env, threadId);
     return;
   }
+  if (/^\/pending(?:\s|$)/i.test(text)) {
+    await adminHandlers.handlePendingCommand(env, threadId);
+    return;
+  }
   if (text === "/whoami") {
     await adminHandlers.handleWhoamiCommand(env, threadId, senderId);
     return;
@@ -1718,11 +1724,22 @@ async function _handleAdminReplyInner(msg, env, ctx) {
   if (text === "/unmute") { await adminActions.unmute(env, threadId, userId); return; }
   if (text.startsWith("/note")) { await adminActions.note(env, threadId, userId, text); return; }
 
+  // 已注册的管理命令即使参数有误，也不能作为客服正文投递或结清待回复。
+  if (isAdminCommandText(text)) {
+    await tgCall(env, 'sendMessage', {
+      chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: ADMIN_COPY.commandUsage,
+    });
+    return;
+  }
+
   const destination = { direction: 'admin_to_user', targetChatId: userId, topicId: threadId, userId };
   if (msg.media_group_id) return mediaGroup.handleMediaGroup(msg, env, ctx, destination);
-  const result = await messageDelivery.copy(env, { ...destination, message: msg });
+  const link = { ...destination, message: msg };
+  const result = await messageDelivery.copy(env, link, await messageDelivery.resolveReply(env, link));
   const tracked = await trackDeliveryResult(env, msg, { ...destination, method: 'copyMessage' }, result);
-  if (tracked.status !== 'delivered') {
+  if (tracked.status === 'queued') {
+    if (tracked.jobKey) await sendQueuedReplyReceipt(env, threadId, msg.message_id, tracked.jobKey);
+  } else if (tracked.status !== 'delivered') {
     await notifyReplyDelivery(env, threadId, msg.message_id, tracked);
   }
   return tracked;
@@ -1742,24 +1759,34 @@ async function findPreviousDelivery(env, message) {
     createD1Storage(env.TG_BOT_DB).getMessageLink(direction, sourceChat, sourceId),
     key ? createDeliveryStore(env.TG_BOT_DB).get(key) : null,
   ]);
-  if (link || job?.state === 'done') return { status: 'delivered' };
+  if (link) {
+    return Number(link.targetMessageId) > 0 ? { status: 'delivered' }
+      : { status: 'unknown', code: 'missing_target_message_id' };
+  }
+  if (job?.state === 'done') return { status: 'delivered' };
   if (job?.state === 'ready' || job?.state === 'running') return { status: 'queued' };
   if (job?.state === 'failed') return { status: 'failed', code: job.error_code || 'delivery_failed' };
   return null;
+}
+
+// 暂存与重试只保存消息编号，绝不保存嵌套的引用消息、作者资料或引用原文。
+function pendingReference(msg) {
+  const replyId = sourceReplyId(msg);
+  return replyId ? { id: msg.message_id, replyId } : msg.message_id;
 }
 
 async function trackDeliveryResult(env, msg, destination, result) {
   if (!['retryable', 'unknown', 'failed'].includes(result.status)) return result;
   const sourceChatId = msg.chat.id;
   const key = ['reference', destination.direction, sourceChatId, msg.message_id].join(':');
-  const item = { id: msg.message_id, senderId: msg.from?.id };
+  const item = { id: msg.message_id, senderId: msg.from?.id, replyId: sourceReplyId(msg) ?? undefined };
   const target = { ...destination, sourceChatId, method: result.method || destination.method || 'forwardMessage' };
   const store = createDeliveryStore(env.TG_BOT_DB);
   const now = Date.now();
   if (result.status === 'retryable') {
     const retryAfter = Math.max(1, Number(result.retryAfter) || 5);
     const queued = await store.enqueue(key, 'reference', target, item.id, item, now + retryAfter * 1000, now);
-    if (queued) return { status: 'queued' };
+    if (queued) return { status: 'queued', jobKey: key };
     const existing = await store.get(key);
     if (existing?.state === 'ready' || existing?.state === 'running') return { status: 'queued' };
     return { status: 'unknown', code: 'delivery_already_processed' };
@@ -1768,18 +1795,18 @@ async function trackDeliveryResult(env, msg, destination, result) {
   return result;
 }
 
-async function enqueueVerificationReplay(env, userId, messageId) {
+async function enqueueVerificationReplay(env, userId, messageId, replyId) {
   const key = ['reference', 'user_to_admin', userId, messageId].join(':');
   const now = Date.now();
   const queued = await createDeliveryStore(env.TG_BOT_DB).enqueue(
     key, 'verification', { direction: 'user_to_admin', userId, sourceChatId: userId, targetChatId: env.SUPERGROUP_ID },
-    messageId, { id: messageId }, now, now,
+    messageId, { id: messageId, replyId }, now, now,
   );
   return queued ? key : null;
 }
 
 async function runVerificationReplay(env, key) {
-  return (await deliveryRunner.run(env, key, { reportFailure: false })) || { status: 'skipped' };
+  return (await deliveryRunner.run(env, key, { reportOutcome: false })) || { status: 'skipped' };
 }
 
 async function userDeliveryBlocked(env, userId, user) {
@@ -1796,6 +1823,9 @@ async function deliverQueuedMessage(env, job) {
   const store = createD1Storage(env.TG_BOT_DB);
   const user = await store.getUser(userId);
   const items = Object.values(job.items);
+  const first = items[0];
+  const message = { chat: { id: sourceChatId }, message_id: first.id };
+  if (first.replyId) message.reply_to_message = { message_id: first.replyId };
   if (job.kind === 'verification') {
     if (String(targetChatId) !== String(env.SUPERGROUP_ID) || await userDeliveryBlocked(env, userId, user)) {
       return { status: 'failed', code: 'conversation_unavailable' };
@@ -1803,9 +1833,7 @@ async function deliverQueuedMessage(env, job) {
     if (!await getVerificationState(env, userId, user) || await env.TOPIC_MAP.get(`needs_verify:${userId}`)) {
       return { status: 'retryable', code: 'verification_not_visible', retryAfter: 60 };
     }
-    const messageId = items[0].id;
-    if (await store.getMessageLink(direction, sourceChatId, messageId)) return { status: 'delivered', duplicate: true };
-    const message = { chat: { id: sourceChatId }, message_id: messageId };
+    if (await store.getMessageLink(direction, sourceChatId, first.id)) return { status: 'delivered', duplicate: true };
     const result = await forwardToTopic(message, userId, `user:${userId}`, env, null, { fromQueue: true });
     if (result.status === 'rejected') return { status: 'failed', code: 'conversation_unavailable' };
     return result;
@@ -1836,38 +1864,106 @@ async function deliverQueuedMessage(env, job) {
   }
   if (job.kind === 'album') return mediaGroup.deliver(env, job);
 
-  const message = { chat: { id: sourceChatId }, message_id: items[0].id };
   if (method === 'copyMessage') {
-    return messageDelivery.copy(env, { ...job.destination, message });
+    const link = { ...job.destination, message };
+    return messageDelivery.copy(env, link, await messageDelivery.resolveReply(env, link));
   }
   return executeMessageForward(message, userId, topicId, env, { fromQueue: true });
 }
 
+async function notifyPrivateDelivery(env, userId, messageId, result, { recovered = false } = {}) {
+  if (result.status === 'delivered' || result.status === 'queued') {
+    const noticeStatus = recovered && result.status === 'delivered' ? 'recovered' : result.status;
+    const text = {
+      delivered: USER_COPY.deliveryAccepted,
+      queued: USER_COPY.deliveryQueued,
+      recovered: USER_COPY.deliveryRecovered,
+    }[noticeStatus];
+    await sendHourlyNotice(env, userId, noticeKey.delivery(userId, noticeStatus), text);
+    return;
+  }
+  if (result.status !== 'failed' && result.status !== 'unknown') return;
+  // 验证限流入口已经给出单独的重试时间。
+  if (result.code === 'verification_rate_limited') return;
+  try {
+    await tgCall(env, 'sendMessage', {
+      chat_id: userId,
+      reply_parameters: { message_id: Number(messageId), allow_sending_without_reply: true },
+      text: result.status === 'unknown' ? USER_COPY.deliveryUnknown
+        : result.code === 'chat_not_found' ? USER_COPY.systemBusy : USER_COPY.deliveryFailed,
+    });
+  } catch (error) {
+    Logger.warn('private_delivery_notice_failed', { userId, error: error?.message });
+  }
+}
+
+function replyDeliveryText(result) {
+  if (result.status === 'delivered') return ADMIN_COPY.replyDelivered;
+  if (result.status === 'queued') return ADMIN_COPY.replyQueued;
+  if (result.status === 'unknown') return ADMIN_COPY.replyUnconfirmed;
+  if (result.code === 'rate_limited') return ADMIN_COPY.replyRateLimitExhausted;
+  return result.code === 'user_unreachable' ? ADMIN_COPY.replyUserUnreachable : ADMIN_COPY.replyFailed;
+}
+
 async function notifyReplyDelivery(env, threadId, messageId, result) {
-  const text = {
-    user_unreachable: '⚠️ 用户已屏蔽机器人，回复未送达。',
-    queued: '⏳ Telegram 限流，回复已排队等待重试。',
-    unknown: '⚠️ 无法确认回复是否送达。',
-  }[result.status === 'unknown' ? 'unknown' : result.code || result.status] || '⚠️ 回复未送达。';
-  await tgCall(env, 'sendMessage', {
+  return tgCall(env, 'sendMessage', {
     chat_id: env.SUPERGROUP_ID,
     message_thread_id: threadId,
     reply_parameters: { message_id: Number(messageId), allow_sending_without_reply: true },
-    text,
+    text: replyDeliveryText(result),
   });
 }
 
-async function notifyQueuedDeliveryFailure(env, job, result) {
-  const { direction, userId, topicId } = job.destination;
-  if (direction === 'admin_to_user') {
-    const first = Object.values(job.items)[0];
-    if (result.code !== 'topic_binding_changed') await notifyReplyDelivery(env, topicId, first.id, result);
+async function editReplyReceipt(env, receiptMessageId, result) {
+  return tgCall(env, 'editMessageText', {
+    chat_id: env.SUPERGROUP_ID,
+    message_id: receiptMessageId,
+    text: replyDeliveryText(result),
+  });
+}
+
+async function sendQueuedReplyReceipt(env, threadId, messageId, jobKey) {
+  try {
+    const response = await notifyReplyDelivery(env, threadId, messageId, { status: 'queued' });
+    const receipt = response.result?.message_id;
+    if (!response.ok || !receipt) return;
+    const job = await createDeliveryStore(env.TG_BOT_DB).setReceiptMessage(jobKey, receipt);
+    // 如果 Cron 已完成投递，立即把排队提示改为最终结果。
+    if (job?.state === 'done') await editReplyReceipt(env, receipt, { status: 'delivered' });
+    if (job?.state === 'failed') {
+      await editReplyReceipt(env, receipt, { status: job.delivery_status ?? 'unknown', code: job.error_code });
+    }
+  } catch (error) {
+    Logger.warn('reply_receipt_failed', { error: error?.message });
+  }
+}
+
+async function notifyQueuedDeliveryOutcome(env, job, result) {
+  const { direction, userId, topicId, sourceChatId } = job.destination;
+  const first = Object.values(job.items)[0];
+  if (direction === 'user_to_admin') {
+    if (!result.duplicate) {
+      const recovered = job.kind !== 'album' || job.attempts > 1;
+      await notifyPrivateDelivery(env, Number(userId), first.id, result, { recovered });
+    }
     return;
   }
-  await tgCall(env, 'sendMessage', {
-    chat_id: userId,
-    text: result.status === 'unknown' ? VERIFY_COPY.pendingDeliveryUnconfirmed : VERIFY_COPY.pendingSendFailed,
-  });
+  if (String(sourceChatId) !== env.SUPERGROUP_ID) return;
+  if (job.kind === 'reference') {
+    // 回执写入可能晚于任务认领，此时才需要补读最新记录。
+    let receipt = job.destination.receiptMessageId;
+    if (!receipt) {
+      const current = await createDeliveryStore(env.TG_BOT_DB).get(job.key);
+      receipt = current && JSON.parse(current.destination).receiptMessageId;
+    }
+    if (receipt) {
+      const edited = await editReplyReceipt(env, receipt, result);
+      if (edited.ok || edited.description?.toLowerCase().includes('message is not modified')) return;
+    }
+  }
+  if (result.code !== 'topic_binding_changed' && (job.kind === 'reference' || result.status !== 'delivered')) {
+    await notifyReplyDelivery(env, topicId, first.id, result);
+  }
 }
 
 // ---------------- 其他辅助函数 ----------------

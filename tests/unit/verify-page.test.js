@@ -66,6 +66,25 @@ describe('verify-page', () => {
     expect(page).toContain('tg://resolve');
   });
 
+  it('验证完成提示待发消息已排队，且返回链接指向配置的机器人', () => {
+    const html = renderVerifyPage({
+      siteKey: 'test-key', code: 'sample', userId: '42', workerUrl: 'https://worker.test',
+      botUsername: '@ExampleSupportBot',
+    });
+    expect(html).toContain('href="https://t.me/ExampleSupportBot"');
+    expect(html).toContain('返回机器人对话');
+    expect(html).toContain('条消息已排队');
+    expect(html).not.toContain('数秒内送达');
+  });
+
+  it('错误页同样提供可信的机器人链接，非法配置回退到 Telegram', () => {
+    expect(renderVerifyErrorPage({ botUsername: 'ExampleSupportBot' }))
+      .toContain('href="https://t.me/ExampleSupportBot"');
+    const invalid = renderVerifyErrorPage({ botUsername: 'evil.invalid/?x="bad"' });
+    expect(invalid).toContain('href="tg://resolve"');
+    expect(invalid).not.toContain('evil.invalid');
+  });
+
   it('返回 Telegram 按钮默认可见（加载/失败态用户也可返回，而非仅成功后才出现）', () => {
     // 按钮不应初始隐藏：用户误入页面或验证失败时需要随时能返回 Telegram
     expect(page).not.toContain('#back-btn{display:none}');

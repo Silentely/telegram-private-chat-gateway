@@ -214,6 +214,7 @@ export function commandArgument(text, command) {
  * worker.js 与 admin-actions.js 共用，避免通知键前缀拼写漂移。
  */
 export const noticeKey = {
+  delivery: (userId, status) => `delivery_notice:${userId}:${status}`,
   ban: (userId) => `ban_notice:${userId}`,
   mute: (userId) => `mute_notice:${userId}`,
   cmdHint: (userId) => `cmd_hint:${userId}`,
@@ -227,7 +228,7 @@ export const noticeKey = {
  * @returns {boolean}
  */
 const ADMIN_COMMAND_PATTERN =
-  /^\/(help|menu|dashboard|sysinfo|system|status|stats|rank|activity|heat|whoami|find|notes|cleanup|listwords|addword|delword|panel|info|ban|unban|close|open|mute|unmute|trust|reset|note|synccommands)(@|\s|$)/i;
+  /^\/(help|menu|dashboard|sysinfo|system|status|stats|rank|activity|heat|pending|whoami|find|notes|cleanup|listwords|addword|delword|panel|info|ban|unban|close|open|mute|unmute|trust|reset|note|synccommands)(@|\s|$)/i;
 export function isAdminCommandText(text) {
   return ADMIN_COMMAND_PATTERN.test(String(text ?? ''));
 }

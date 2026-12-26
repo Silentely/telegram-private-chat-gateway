@@ -14,14 +14,19 @@ export function createMockKV(initialData = new Map()) {
     return entry && entry.expiresAt !== null && Date.now() > entry.expiresAt;
   }
 
+  function readValue(key, options) {
+    const entry = store.get(key);
+    if (!entry || isExpired(entry)) return null;
+    if (options?.type === 'json' && typeof entry.value === 'string') {
+      try { return JSON.parse(entry.value); } catch { return null; }
+    }
+    return entry.value;
+  }
+
   return {
     async get(key, options) {
-      const entry = store.get(key);
-      if (!entry || isExpired(entry)) return null;
-      if (options?.type === 'json' && typeof entry.value === 'string') {
-        try { return JSON.parse(entry.value); } catch { return null; }
-      }
-      return entry.value;
+      if (Array.isArray(key)) return new Map(key.map(name => [name, readValue(name, options)]));
+      return readValue(key, options);
     },
 
     async put(key, value, options) {

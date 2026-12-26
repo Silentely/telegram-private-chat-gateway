@@ -13,6 +13,7 @@ import {
   pickPeakDays,
   formatPeakDays,
   activitySourceLabel,
+  displayUserLabel,
 } from './activity-summary.js';
 import {
   escapeHtml,
@@ -26,6 +27,8 @@ import {
   formatHeatBlock,
   formatCompareLine,
   buildAdminHomeKeyboard,
+  buildPendingPage,
+  PENDING_PAGE_SIZE,
   buildBanConfirmKeyboard,
   buildCloseConfirmKeyboard,
   buildResetConfirmKeyboard,
@@ -165,13 +168,14 @@ async function handleHelpCommand(env, threadId, senderId = null) {
 
 <b>推荐用法</b>
 • <code>/menu</code> — 按钮首页（最省事）
+• <code>/pending</code> — 按等待时长查看待回复会话，点姓名进入话题
 • 用户话题内 <code>/panel</code> 或 <code>/info</code> — 一键操作
 • <code>/sysinfo</code> / <code>/rank</code> — 系统与今日活跃看板
 • 统计「今日」按 <b>中国时间 CST</b> 日切
 
 <b>全局命令</b>
-/menu /sysinfo /stats /rank /whoami
-/find 词 · /notes 关键词
+/menu /pending /sysinfo /stats /rank /whoami
+/find 词 · /notes 关键词 · /notes uid:123456
 /cleanup /listwords /addword /delword
 /synccommands <i>(Owner)</i>
 
@@ -191,6 +195,12 @@ async function handleHelpCommand(env, threadId, senderId = null) {
 }
 
 async function handleMenuCommand(env, threadId, senderId) {
+  let count = null;
+  try {
+    count = await createD1Storage(env.TG_BOT_DB).countPendingReplies(env.SUPERGROUP_ID);
+  } catch (error) {
+    recordSystemError('pending_count_failed', error, {}, env);
+  }
   const text = [
     `🏠 <b>管理菜单</b> · v${GATEWAY_VERSION}`,
     SEP_LINE,
@@ -206,7 +216,7 @@ async function handleMenuCommand(env, threadId, senderId) {
     message_thread_id: threadId,
     text,
     parse_mode: 'HTML',
-    reply_markup: buildAdminHomeKeyboard(isOwnerUser(env, senderId)),
+    reply_markup: buildAdminHomeKeyboard(isOwnerUser(env, senderId), count),
   });
 }
 
@@ -553,35 +563,44 @@ async function handleSysinfoCommand(env, threadId, opts = {}) {
       ].filter(Boolean),
     };
   }
-  if (opts.edit?.chatId && opts.edit?.messageId) {
-    const res = await tgCall(env, 'editMessageText', {
-      chat_id: opts.edit.chatId,
-      message_id: opts.edit.messageId,
-      text,
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-      reply_markup: markup,
-    });
-    if (!res?.ok) {
-      await tgCall(env, 'sendMessage', {
-        chat_id: env.SUPERGROUP_ID,
-        message_thread_id: threadId,
-        text,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-        reply_markup: markup,
-      });
-    }
-    return;
-  }
-  await tgCall(env, 'sendMessage', {
-    chat_id: env.SUPERGROUP_ID,
-    message_thread_id: threadId,
+  return sendDashboardPage(env, threadId, { text, markup }, opts.edit);
+}
+
+async function sendDashboardPage(env, threadId, { text, markup }, edit) {
+  const content = {
     text,
     parse_mode: 'HTML',
     disable_web_page_preview: true,
     reply_markup: markup,
+  };
+  if (edit?.chatId && edit?.messageId) {
+    const res = await tgCall(env, 'editMessageText', {
+      chat_id: edit.chatId, message_id: edit.messageId, ...content,
+    });
+    // 快速连续刷新时，Telegram 对内容未变的编辑返回 400，此时无需追加消息。
+    if (res?.ok || res?.description?.toLowerCase().includes('message is not modified')) return;
+  }
+  await tgCall(env, 'sendMessage', {
+    chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, ...content,
   });
+}
+
+async function handlePendingCommand(env, threadId, { page = 0, edit = null } = {}) {
+  let result;
+  try {
+    const storage = createD1Storage(env.TG_BOT_DB);
+    const load = index => storage.listPendingReplies(env.SUPERGROUP_ID, index * PENDING_PAGE_SIZE, PENDING_PAGE_SIZE);
+    result = await load(page);
+    // 翻页过程中队列会缩短，原页消失时回到剩余的最后一页。
+    if (page > 0 && !result.users.length) {
+      page = Math.max(0, Math.ceil(result.total / PENDING_PAGE_SIZE) - 1);
+      if (result.total) result = await load(page);
+    }
+  } catch (error) {
+    recordSystemError('pending_list_failed', error, {}, env);
+    result = { total: null, users: [] };
+  }
+  return sendDashboardPage(env, threadId, buildPendingPage(env.SUPERGROUP_ID, result, page), edit);
 }
 
 async function handleStatsCommand(env, threadId) {
@@ -593,11 +612,12 @@ async function handleRankCommand(env, threadId, opts = {}) {
 }
 
 /**
- * 备注搜索 /notes [关键词]；无关键词时列出最近备注
+ * /notes 列表，/notes 关键词查正文，/notes uid:123456 精确查 UID。
  */
 async function handleNotesCommand(env, threadId, queryText = '') {
   const q = commandArgument(queryText, 'notes');
-  if (!env.TOPIC_MAP?.list) {
+  const kv = env.TOPIC_MAP;
+  if (!kv?.list) {
     await tgCall(env, 'sendMessage', {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -606,36 +626,42 @@ async function handleNotesCommand(env, threadId, queryText = '') {
     return;
   }
 
+  const uid = /^uid:\s*(\d{1,20})$/i.exec(q)?.[1];
   const needle = q.toLowerCase();
+  const usage = '<code>/notes 关键词</code> 搜正文 · <code>/notes uid:123456</code> 查 UID';
+  const displayQuery = escapeHtml(q.slice(0, 100));
   const matches = [];
-  let cursor;
-  let pages = 0;
+  const maxMatches = 12;
   const maxPages = 12;
+  let truncated = false;
   try {
-    do {
-      const result = await env.TOPIC_MAP.list({ prefix: 'note:', cursor, limit: 100 });
-      const batchKeys = (result.keys || [])
-        .map(key => String(key.name || ''))
-        .filter(name => {
-          const uid = name.slice(5);
-          return uid && (!needle || uid.includes(needle));
-        });
-      // 分批并发读取备注，避免逐条串行等待 KV
-      for (let i = 0; i < batchKeys.length && matches.length < 12; i += 20) {
-        const chunk = batchKeys.slice(i, i + 20);
-        const notes = await Promise.all(chunk.map(name => env.TOPIC_MAP.get(name)));
-        for (let j = 0; j < chunk.length && matches.length < 12; j += 1) {
-          const note = notes[j];
-          if (!note) continue;
-          const userId = String(chunk[j]).slice(5);
-          const noteStr = String(note);
-          if (needle && !noteStr.toLowerCase().includes(needle)) continue;
-          matches.push({ userId, note: noteStr });
+    if (uid) {
+      const note = await kv.get(`note:${uid}`);
+      if (note) matches.push({ userId: uid, note });
+    } else {
+      let cursor;
+      for (let page = 0; page < maxPages; page++) {
+        const result = await kv.list({ prefix: 'note:', cursor, limit: needle ? 100 : maxMatches + 1 });
+        const keys = (result.keys || [])
+          .map(key => key.name)
+          .filter(name => /^note:\d{1,20}$/.test(name));
+        if (keys.length) {
+          const notes = await kv.get(keys);
+          for (const name of keys) {
+            const note = notes.get(name);
+            if (!note || !note.toLowerCase().includes(needle)) continue;
+            if (matches.length === maxMatches) {
+              truncated = true;
+              break;
+            }
+            matches.push({ userId: name.slice(5), note });
+          }
         }
+        if (truncated || result.list_complete) break;
+        cursor = result.cursor;
+        if (page + 1 === maxPages) truncated = true;
       }
-      cursor = result.list_complete ? undefined : result.cursor;
-      pages += 1;
-    } while (cursor && pages < maxPages && matches.length < 12);
+    }
   } catch (e) {
     recordSystemError('notes_search_failed', e, {}, env);
     await tgCall(env, 'sendMessage', {
@@ -651,9 +677,13 @@ async function handleNotesCommand(env, threadId, queryText = '') {
     await tgCall(env, 'sendMessage', {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
-      text: q
-        ? `🔎 未找到含「${escapeHtml(q)}」的备注\n\n用法: <code>/notes 关键词</code>\n也可: <code>/find ${escapeHtml(q)}</code> 找用户`
-        : '📝 暂无备注。\n在用户话题内用 <code>/note 内容</code> 添加，再用 <code>/notes 关键词</code> 检索。',
+      text: [
+        uid ? `🔎 UID <code>${uid}</code> 暂无备注。`
+          : q ? `🔎 ${truncated ? '已扫描范围内' : ''}未找到含「${displayQuery}」的备注。`
+            : '📝 暂无备注。在用户话题内用 <code>/note 内容</code> 添加。',
+        '',
+        usage,
+      ].join('\n'),
       parse_mode: 'HTML',
       reply_markup: buildAdminHomeKeyboard(false),
     });
@@ -669,21 +699,25 @@ async function handleNotesCommand(env, threadId, queryText = '') {
     } catch { /* ignore */ }
   }
 
-  const truncated = matches.length >= 12 || Boolean(cursor);
   const lines = [
-    `🔎 <b>备注搜索</b>${q ? ` · 「${escapeHtml(q)}」` : ' · 最近'}`,
-    `共 ${matches.length} 条${truncated ? '（已截断，可加关键词缩小）' : ''}`,
+    q ? `🔎 <b>备注搜索</b> · 「${displayQuery}」` : '🔎 <b>备注列表</b>',
+    `显示 ${matches.length} 条${truncated ? '（结果有限，可缩小关键词或按 UID 查找）' : ''}`,
     SEP_LINE,
   ];
   const jumpUsers = [];
   for (const m of matches) {
     const u = userMap.get(m.userId) || { userId: m.userId };
     jumpUsers.push(u);
-    const label = escapeHtml(displayUserLabel(u));
-    lines.push(`• ${label} · <code>${escapeHtml(m.userId)}</code>`);
-    lines.push(`  📝 ${escapeHtml(m.note.slice(0, 120))}${m.note.length > 120 ? '…' : ''}`);
+    const label = displayUserLabel(u);
+    const name = label === m.userId ? '' : `${escapeHtml(label.slice(0, 80))} · `;
+    lines.push(`• ${name}<code>${escapeHtml(m.userId)}</code>`);
+    // 匹配位于长备注末尾时，摘录仍需展示命中内容。
+    const index = needle && !uid ? m.note.toLowerCase().indexOf(needle) : 0;
+    const start = Math.max(0, index - 24);
+    const excerpt = m.note.slice(start, start + 120);
+    lines.push(`  📝 ${start ? '…' : ''}${escapeHtml(excerpt)}${start + excerpt.length < m.note.length ? '…' : ''}`);
   }
-  lines.push('', '<i>点下方按钮打开用户面板</i>');
+  lines.push('', usage, '<i>点下方按钮打开用户面板</i>');
 
   await tgCall(env, 'sendMessage', {
     chat_id: env.SUPERGROUP_ID,
@@ -819,11 +853,12 @@ async function handleSyncCommandsCommand(env, threadId, senderId) {
     { command: 'menu', description: '管理菜单' },
     { command: 'sysinfo', description: '系统信息' },
     { command: 'stats', description: '今日统计' },
+    { command: 'pending', description: '查看待回复会话，按等待时长排序' },
     { command: 'rank', description: '今日活跃排行' },
     { command: 'panel', description: '用户快捷面板' },
     { command: 'info', description: '用户资料' },
     { command: 'find', description: '查找用户' },
-    { command: 'notes', description: '搜索备注' },
+    { command: 'notes', description: '列出备注，按关键词搜索或用 uid:数字 查询' },
     { command: 'note', description: '写/看备注' },
     { command: 'whoami', description: '查看我的权限' },
     { command: 'ban', description: '封禁（需确认）' },
@@ -865,6 +900,18 @@ async function handleAdminUiCallback(query, env, ctx) {
     const chatId = query.message?.chat?.id;
     const messageId = query.message?.message_id;
     const parts = data.split(':');
+
+    if (parts[0] === 'adm' && parts[1] === 'pending') {
+      if (String(chatId) !== String(env.SUPERGROUP_ID) || !messageId || !/^adm:pending:\d{1,8}$/.test(data)) {
+        await tgCall(env, 'answerCallbackQuery', {
+          callback_query_id: query.id, text: ADMIN_COPY.cbUnknownCallback, show_alert: true,
+        });
+        return;
+      }
+      await tgCall(env, 'answerCallbackQuery', { callback_query_id: query.id });
+      await handlePendingCommand(env, threadId, { page: Number(parts[2]), edit: { chatId, messageId } });
+      return;
+    }
 
     // adm:sys:overview | storage | errors | stats | activity
     if (parts[0] === 'adm' && parts[1] === 'sys') {
@@ -1118,6 +1165,7 @@ async function handleAdminUiCallback(query, env, ctx) {
     loadTodayActivity,
     handleHelpCommand,
     handleMenuCommand,
+    handlePendingCommand,
     handleSysinfoCommand,
     handleStatsCommand,
     handleRankCommand,

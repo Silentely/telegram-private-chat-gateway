@@ -101,7 +101,7 @@ export const VERSION_1_STATEMENTS = [
     ON admin_audit_log(created_at)`,
 ];
 
-const VERSION_2_STATEMENTS = [
+export const VERSION_2_STATEMENTS = [
   'ALTER TABLE users ADD COLUMN topic_state TEXT',
   `CREATE TABLE IF NOT EXISTS delivery_jobs (
     job_key TEXT PRIMARY KEY,
@@ -123,6 +123,12 @@ const VERSION_2_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_delivery_jobs_claimed ON delivery_jobs(claimed_at) WHERE state = 'running'",
 ];
 
+const VERSION_3_STATEMENTS = [
+  // 群内消息 ID 反查原消息，同时按方向与目标群筛选待回复的入站映射。
+  `CREATE INDEX IF NOT EXISTS idx_message_links_target
+    ON message_links(direction, target_chat_id, target_message_id, user_id, topic_id, created_at)`,
+];
+
 async function runMigrations(db, now) {
   await db.prepare(SCHEMA_MIGRATIONS_SQL).run();
   const getVersion = async () => Number((await db.prepare(
@@ -132,6 +138,7 @@ async function runMigrations(db, now) {
   const migrations = [
     [1, 'initial_schema', VERSION_1_STATEMENTS],
     [2, 'topic_state_and_delivery_jobs', VERSION_2_STATEMENTS],
+    [3, 'message_link_lookup', VERSION_3_STATEMENTS],
   ];
   for (const [version, name, statements] of migrations) {
     if (applied >= version) continue;

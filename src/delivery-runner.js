@@ -1,7 +1,7 @@
 import { createDeliveryStore } from './storage/delivery-store.js';
 
-export function createDeliveryRunner({ deliver, onFailure, logger }) {
-  async function run(env, key, { reportFailure = true } = {}) {
+export function createDeliveryRunner({ deliver, onOutcome, logger }) {
+  async function run(env, key, { reportOutcome = true } = {}) {
     const store = createDeliveryStore(env.TG_BOT_DB);
     const job = await store.claim(key, Date.now());
     if (!job) return;
@@ -17,7 +17,13 @@ export function createDeliveryRunner({ deliver, onFailure, logger }) {
     if (state === 'failed') {
       if (result.status === 'retryable') result = { status: 'failed', code: result.code };
       logger.warn('delivery_job_failed', { kind: job.kind, code: result.code, attempts: job.attempts });
-      if (reportFailure) await onFailure(env, job, result);
+    }
+    if (reportOutcome && state !== 'retry') {
+      try {
+        await onOutcome(env, job, result);
+      } catch (error) {
+        logger.warn('delivery_receipt_failed', { kind: job.kind, error: error?.message });
+      }
     }
     return state === 'retry' ? { status: 'queued' } : result;
   }

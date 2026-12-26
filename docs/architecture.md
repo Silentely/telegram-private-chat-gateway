@@ -57,12 +57,12 @@ flowchart TB
 | `src/update-router.js` | Telegram Update ID 提取、幂等声明、完成和可重试失败状态 |
 | `src/conversation-service.js` | `createConversationService()`：编辑消息映射查询与修改通知；新消息转发与话题创建由 worker.js 编排 |
 | `src/admin-service.js` | `createAdminService()`：角色授权、私聊管理员入口、资料卡 Callback（`v1:*`）、规则写入和审计 |
-| `src/admin-commands.js` | `createAdminCommandHandlers()`：群内 `/menu` `/sysinfo` `/stats` `/rank` `/find` `/notes` 与 `adm:*` 回调编排 |
+| `src/admin-commands.js` | `createAdminCommandHandlers()`：群内 `/menu` `/pending` `/sysinfo` `/stats` `/rank` `/find` `/notes` 与 `adm:*` 回调编排 |
 | `src/admin-actions.js` | `createAdminActions()`：用户状态操作、词库管理与批量清理等管理动作 |
 | `src/verification.js` | `createVerificationModule()`：本地题库 + Turnstile 人机验证编排与待发消息回放 |
 | `src/media-group.js` | 相册成员按源消息 ID 聚合，使用 `copyMessages` 批量复制 |
 | `src/topic-binding.js` | D1 正反向话题绑定、旧 KV 迁移、关闭与重开同步 |
-| `src/message-delivery.js` | 消息复制、投递结果分类和消息映射确认 |
+| `src/message-delivery.js` | 引用定位、消息复制、投递结果分类和消息映射确认 |
 | `src/delivery-runner.js` | 原子认领、限流重试和后台失败结果处理 |
 | `src/spam.js` | `createSpamModule()`：垃圾检测（关键词/链接/重复）与管理员告警、统计 |
 | `src/blocked-words.js` | `getBlockedWords()`：硬编码 + KV 动态屏蔽词库共享读取 |
@@ -138,7 +138,7 @@ sequenceDiagram
     Worker->>D1: acquireTopicLock
     Worker->>Group: createForumTopic（必要时）
     Worker->>D1: setTopic
-    Worker->>Group: forwardMessage（失败时降级 copyMessage）
+    Worker->>Group: 引用命中时 copyMessage，其他单条消息优先 forwardMessage
     Worker->>D1: saveMessageLink
 ```
 
@@ -158,6 +158,10 @@ Topic 创建同时使用：
 ### 消息映射
 
 用户到管理员和管理员到用户的消息均保存方向、源消息、目标消息、Topic、用户和内容快照哈希。该映射支持编辑消息同步和问题排查，并受 30 天保留期控制。
+
+管理员的 `/pending` 使用现有双向映射计算待回复人数与列表，不另写会话标记。对每个当前用户和话题，取成功投递的最新客服回复在群里的消息 ID，再统计更晚进入同一话题的访客消息。编辑只修改快照，延迟完成的补发按客服原消息在群内的位置结算。Telegram 返回占位消息编号 `0` 时，投递状态记为未知，历史占位映射也不参与结算。
+
+引用回复会在同一用户、群、话题和消息方向内查找源或目标消息编号。查询时还会核对 D1 当前话题绑定。仅有唯一有效映射时，单条投递用 `copyMessage` 的 `reply_parameters` 引用目标会话中的消息；缺少可靠映射时沿用原路径。验证暂存和限流重试仅携带被回复的本端消息 ID，投递前重新查映射。相册仍按组复制。
 
 ## 管理员回复流
 

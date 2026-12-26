@@ -55,7 +55,7 @@ try {
   assert.equal((await smokeFetch('/health')).status, 200);
   const d1 = await smokeFetch('/health/d1');
   assert.equal(d1.status, 200);
-  assert.equal((await d1.json()).schemaName, 'topic_state_and_delivery_jobs');
+  assert.equal((await d1.json()).schemaName, 'message_link_lookup');
   assert.equal((await postUpdate('invalid')).status, 401);
   assert.equal((await postUpdate(secret)).status, 200);
   assert.equal((await postUpdate(secret)).status, 200);

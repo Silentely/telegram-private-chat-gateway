@@ -186,7 +186,7 @@ describe('D1 migrations', () => {
     await ensureMigrations(db, 1000);
     await ensureMigrations(db, 2000);
 
-    expect(db._table('schema_migrations')).toHaveLength(2);
+    expect(db._table('schema_migrations')).toHaveLength(3);
     expect(db._table('schema_migrations')[0]).toMatchObject({
       version: 1,
       name: 'initial_schema',
@@ -223,6 +223,7 @@ describe('D1 migrations', () => {
       'idx_rules_type_enabled_priority',
       'idx_processed_updates_claimed_at',
       'idx_message_links_created_at',
+      'idx_message_links_target',
       'idx_admin_audit_created_at',
     ]));
   });

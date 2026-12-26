@@ -58,8 +58,13 @@ export const USER_COPY = {
     'ℹ️ 该指令仅供管理员在超级群话题内使用。如需联系管理员，直接发送消息即可。',
   /** 普通用户私聊发送未知指令时的一次性提示（每小时节流） */
   unknownCommandHint: 'ℹ️ 未识别的指令。发送 /help 查看可用功能。',
+  deliveryAccepted: '📩 消息已转交客服，请等待回复。',
+  deliveryRecovered: '✅ 排队的消息已转交客服，请等待回复。',
+  deliveryQueued: '⏳ 消息已排队，系统会自动重试，请勿重复发送。',
+  deliveryFailed: '⚠️ 此消息未送达，请稍后重新发送。',
+  deliveryUnknown: '⚠️ 暂无法确认这条消息是否送达，请等待回复，避免重复发送。',
   pendingDelivered(count) {
-    return `📩 刚才的 <b>${count}</b> 条消息已帮您送达管理员。`;
+    return `📩 刚才的 <b>${count}</b> 条消息已转交客服。`;
   },
   muteUserNotify: '🔇 您已被管理员静音，消息暂时不会送达管理员。',
   unmuteUserNotify: '🔊 您的静音已取消，可以继续联系管理员。',
@@ -78,16 +83,16 @@ export const USER_COPY = {
       '直接发送文字 / 图片 / 文件即可联系管理员；一次发送多张图片会按相册合并送达。',
       '',
       '<b>常见问题</b>',
-      '• 提示「人机验证」— 点按钮答题或打开网页完成，答对后消息自动送达',
+      '• 提示「人机验证」— 点按钮答题或打开网页完成，验证通过后，机器人会继续投递待发消息',
       '• 验证链接过期 — 重新发一条消息即可获取新链接',
       '• 提示「包含违规内容」— 修改措辞后重新发送',
       `• 提示「发送过于频繁」— 本次消息未送达，请稍等约 ${rateLimitMinutes} 分钟再发`,
       '• 被静音或封禁 — 会收到单独通知，请等待管理员处理',
       '',
       '<b>命令</b>',
-      '• /start — 开始或重新验证',
+      '• /start — 查看当前验证状态或开始验证',
       '• /help — 本说明',
-      '• /cancel — 取消进行中的操作（内容不会转发给管理员）',
+      '• /cancel — 仅供管理员取消输入，不会撤回已排队的消息',
       '',
       '<i>请勿在此使用管理指令；管理操作仅在超级群话题内有效。</i>',
     ].join('\n');
@@ -95,6 +100,12 @@ export const USER_COPY = {
 };
 
 export const ADMIN_COPY = {
+  replyDelivered: '✅ 回复已送达用户。',
+  replyQueued: '⏳ Telegram 限流，回复已排队等待重试，请勿重复发送。',
+  replyFailed: '⚠️ 回复未送达。',
+  replyUnconfirmed: '⚠️ 无法确认回复是否送达。',
+  replyUserUnreachable: '⚠️ 用户已屏蔽机器人，回复未送达。',
+  replyRateLimitExhausted: '⚠️ 已达到重试上限，回复未送达。请稍后再试。',
   spamIntercepted(userId, reasonText, { threadId, snippet } = {}) {
     const locateHint = threadId
       ? '已发送到该用户话题，可在本话题内使用 <b>/panel</b> 操作。'
@@ -228,6 +239,7 @@ export const ADMIN_COPY = {
   /** v1:* 资料卡回调与后台菜单文案 */
   adminMenuTitle: '管理后台',
   cbInvalidOperation: '无效操作',
+  commandUsage: 'ℹ️ 命令格式有误。发送 /help 查看用法。',
   actionFailed: '⚠️ 无法确认操作完成，请检查用户状态。',
   userNotFound: '用户不存在',
   processed: '已处理',
@@ -248,14 +260,14 @@ export const ADMIN_COPY = {
   /** 话题内未反查到用户（可定位） */
   threadNotLinked: '⚠️ 当前话题未关联用户（请在对应用户 Forum Topic 内执行，或使用 /find）。',
   /** 话题内未反查到用户（不可定位时的全局命令提示） */
-  threadNotLinkedGlobal: '⚠️ 当前话题未关联用户。全局命令：/sysinfo /stats /rank /find /notes /help',
+  threadNotLinkedGlobal: '⚠️ 当前话题未关联用户。全局命令：/pending /sysinfo /stats /rank /find /notes /help',
   /** /find 无参用法提示 */
   findUsage: FIND_USAGE_TEXT,
   /** /find 导航说明卡片（adm:nav:find 与文本命令共用） */
   findNavHelp: [
     '🔍 <b>查找用户</b>',
     FIND_USAGE_TEXT,
-    '备注: <code>/notes 关键词</code>',
+    '备注: <code>/notes 关键词</code> · <code>/notes uid:123456</code>',
     '活跃: <code>/rank</code>',
   ].join('\n'),
   /** listwords 回调不可用时的兜底提示 */

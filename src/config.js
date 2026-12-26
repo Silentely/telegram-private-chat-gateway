@@ -3,6 +3,7 @@
  */
 export const KNOWN_ENV_KEYS = Object.freeze([
   'BOT_TOKEN',
+  'BOT_USERNAME',
   'WEBHOOK_SECRET',
   'SUPERGROUP_ID',
   'OWNER_IDS',
@@ -18,6 +19,7 @@ export const KNOWN_ENV_KEYS = Object.freeze([
 
 const STRING_ENV_KEYS = Object.freeze([
   'BOT_TOKEN',
+  'BOT_USERNAME',
   'WEBHOOK_SECRET',
   'SUPERGROUP_ID',
   'OWNER_IDS',

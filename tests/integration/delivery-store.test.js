@@ -31,6 +31,19 @@ describe('D1 投递任务', () => {
     expect(await store.get('album')).toMatchObject({ state: 'failed', error_code: 'timeout' });
   });
 
+  it('排队提示与任务结束先后互换时，仍能读出正确终态和回执 ID', async () => {
+    const db = createMockD1();
+    await ensureMigrations(db);
+    const store = createDeliveryStore(db);
+    await store.enqueue('receipt', 'reference', { userId: 100 }, 5, { id: 5 }, 10, 0);
+    const job = await store.claim('receipt', 10);
+    await store.settle(job, { status: 'unknown', code: 'network' }, 30);
+    await expect(store.setReceiptMessage('receipt', 91)).resolves.toMatchObject({
+      state: 'failed', delivery_status: 'unknown', error_code: 'network',
+    });
+    expect(JSON.parse((await store.get('receipt')).destination)).toMatchObject({ receiptMessageId: 91, userId: 100 });
+  });
+
   it('永久失败后收到迟到成员时开始一个独立的新批次', async () => {
     const db = createMockD1();
     await ensureMigrations(db);
@@ -62,10 +75,10 @@ describe('D1 投递任务', () => {
     try {
       vi.setSystemTime(1000);
       await store.enqueue('reference', 'reference', {}, 1, { id: 1 }, 1000, 1000);
-      const onFailure = vi.fn();
+      const onOutcome = vi.fn();
       const runner = createDeliveryRunner({
         deliver: async () => ({ status: 'retryable', code: 'rate_limited', retryAfter: 1 }),
-        onFailure,
+        onOutcome,
         logger: { warn() {} },
       });
       const env = { TG_BOT_DB: db };
@@ -75,7 +88,7 @@ describe('D1 投递任务', () => {
       vi.setSystemTime(3000);
       const result = await runner.run(env, 'reference');
       expect(result).toEqual({ status: 'failed', code: 'rate_limited' });
-      expect(onFailure).toHaveBeenCalledWith(env, expect.objectContaining({ attempts: 3 }), result);
+      expect(onOutcome).toHaveBeenCalledWith(env, expect.objectContaining({ attempts: 3 }), result);
     } finally {
       vi.useRealTimers();
     }

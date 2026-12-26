@@ -1,6 +1,7 @@
 // src/config.js
 var KNOWN_ENV_KEYS = Object.freeze([
   "BOT_TOKEN",
+  "BOT_USERNAME",
   "WEBHOOK_SECRET",
   "SUPERGROUP_ID",
   "OWNER_IDS",
@@ -15,6 +16,7 @@ var KNOWN_ENV_KEYS = Object.freeze([
 ]);
 var STRING_ENV_KEYS = Object.freeze([
   "BOT_TOKEN",
+  "BOT_USERNAME",
   "WEBHOOK_SECRET",
   "SUPERGROUP_ID",
   "OWNER_IDS",
@@ -279,6 +281,11 @@ var VERSION_2_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_delivery_jobs_due ON delivery_jobs(state, due_at)",
   "CREATE INDEX IF NOT EXISTS idx_delivery_jobs_claimed ON delivery_jobs(claimed_at) WHERE state = 'running'"
 ];
+var VERSION_3_STATEMENTS = [
+  // 群内消息 ID 反查原消息，同时按方向与目标群筛选待回复的入站映射。
+  `CREATE INDEX IF NOT EXISTS idx_message_links_target
+    ON message_links(direction, target_chat_id, target_message_id, user_id, topic_id, created_at)`
+];
 async function runMigrations(db, now) {
   await db.prepare(SCHEMA_MIGRATIONS_SQL).run();
   const getVersion = async () => Number((await db.prepare(
@@ -287,7 +294,8 @@ async function runMigrations(db, now) {
   const applied = await getVersion();
   const migrations = [
     [1, "initial_schema", VERSION_1_STATEMENTS],
-    [2, "topic_state_and_delivery_jobs", VERSION_2_STATEMENTS]
+    [2, "topic_state_and_delivery_jobs", VERSION_2_STATEMENTS],
+    [3, "message_link_lookup", VERSION_3_STATEMENTS]
   ];
   for (const [version, name, statements] of migrations) {
     if (applied >= version) continue;
@@ -315,6 +323,25 @@ function ensureMigrations(db, now = Date.now()) {
   return migrationPromises.get(db);
 }
 
+// src/maintenance-service.js
+var DAY_MS = 24 * 60 * 60 * 1e3;
+var MESSAGE_LINK_RETENTION_MS = 30 * DAY_MS;
+function createMaintenanceService({ storage }) {
+  async function runRetentionCleanup(now) {
+    const result = await storage.cleanupRetention({
+      updatesBefore: now - 7 * DAY_MS,
+      linksBefore: now - MESSAGE_LINK_RETENTION_MS,
+      auditsBefore: now - 90 * DAY_MS
+    });
+    return {
+      processedUpdates: result.updates,
+      messageLinks: result.links,
+      adminAudits: result.audits
+    };
+  }
+  return { runRetentionCleanup };
+}
+
 // src/storage/d1-storage.js
 var UPDATE_PROCESSING_TIMEOUT_MS = 5 * 60 * 1e3;
 var USER_UPDATE_COLUMNS = {
@@ -338,6 +365,30 @@ function storageValue(key, value) {
     return value == null ? null : String(value);
   }
   return value ?? null;
+}
+var PENDING_REPLIES_SQL = `
+  WITH replies AS (
+    SELECT user_id, topic_id, MAX(CAST(source_message_id AS INTEGER)) AS last_reply
+    FROM message_links
+    WHERE direction = 'admin_to_user' AND source_chat_id = ?
+      AND target_chat_id = user_id AND created_at >= ? AND CAST(target_message_id AS INTEGER) > 0
+    GROUP BY user_id, topic_id
+  ), pending AS (
+    SELECT m.user_id, m.topic_id, MIN(m.created_at) AS waiting_since,
+           MIN(CAST(m.target_message_id AS INTEGER)) AS first_message_id, COUNT(*) AS pending_count
+    FROM message_links m
+    JOIN users u ON u.user_id = m.user_id AND u.topic_id = m.topic_id
+    LEFT JOIN replies r ON r.user_id = m.user_id AND r.topic_id = m.topic_id
+    WHERE m.direction = 'user_to_admin' AND m.target_chat_id = ?
+      AND m.source_chat_id = m.user_id AND m.created_at >= ?
+      AND u.status NOT IN ('closed', 'banned') AND COALESCE(u.topic_state, 'open') = 'open'
+      AND CAST(m.target_message_id AS INTEGER) > COALESCE(r.last_reply, 0)
+    GROUP BY m.user_id, m.topic_id
+  )
+`;
+function pendingBindings(groupId) {
+  const since = Date.now() - MESSAGE_LINK_RETENTION_MS;
+  return [String(groupId), since, String(groupId), since];
 }
 var d1StorageCache = /* @__PURE__ */ new WeakMap();
 function createD1Storage(db) {
@@ -462,6 +513,35 @@ function buildD1Storage(db) {
       `).bind(String(topicId)).first();
       return mapUser(row);
     },
+    async countPendingReplies(groupId) {
+      const row = await db.prepare(`${PENDING_REPLIES_SQL} SELECT COUNT(*) AS total FROM pending`).bind(...pendingBindings(groupId)).first();
+      return Number(row.total);
+    },
+    async listPendingReplies(groupId, offset, limit) {
+      const { results } = await db.prepare(`${PENDING_REPLIES_SQL},
+        page AS (
+          SELECT * FROM pending ORDER BY waiting_since, user_id LIMIT ? OFFSET ?
+        )
+        SELECT totals.total, p.*, u.first_name, u.last_name, u.username
+        FROM (SELECT COUNT(*) AS total FROM pending) totals
+        LEFT JOIN page p ON 1 = 1
+        LEFT JOIN users u ON u.user_id = p.user_id
+        ORDER BY p.waiting_since, p.user_id
+      `).bind(...pendingBindings(groupId), limit, offset).all();
+      return {
+        total: Number(results[0]?.total ?? 0),
+        users: results.filter((row) => row.user_id != null).map((row) => ({
+          userId: row.user_id,
+          topicId: row.topic_id,
+          firstName: row.first_name,
+          lastName: row.last_name,
+          username: row.username,
+          waitingSince: Number(row.waiting_since),
+          firstMessageId: String(row.first_message_id),
+          pendingCount: Number(row.pending_count)
+        }))
+      };
+    },
     async listBoundTopicUsers(after, limit) {
       const { results } = await db.prepare(`
         SELECT user_id FROM users
@@ -570,6 +650,49 @@ function buildD1Storage(db) {
         link.createdAt ?? now,
         now
       ).run();
+    },
+    // 引用既可能指向本端发出的原消息，也可能指向另一端投递过来的副本。
+    // 只取另一端的消息 ID，禁止以相同消息号匹配到其他用户或已解绑的话题。
+    async resolveReplyTarget({ direction, sourceChatId, targetChatId, topicId, userId, replyId }) {
+      if (direction !== "user_to_admin" && direction !== "admin_to_user") return null;
+      if (!Number.isSafeInteger(replyId) || replyId <= 0) return null;
+      const reverse = direction === "user_to_admin" ? "admin_to_user" : "user_to_admin";
+      const since = Date.now() - MESSAGE_LINK_RETENTION_MS;
+      const { results } = await db.prepare(`
+        WITH candidates AS (
+          SELECT target_message_id AS reply_id FROM message_links
+          WHERE direction = ? AND source_chat_id = ? AND source_message_id = ?
+            AND target_chat_id = ? AND topic_id = ? AND user_id = ? AND created_at >= ?
+          UNION ALL
+          SELECT source_message_id AS reply_id FROM message_links
+          WHERE direction = ? AND target_chat_id = ? AND target_message_id = ?
+            AND source_chat_id = ? AND topic_id = ? AND user_id = ? AND created_at >= ?
+        )
+        SELECT reply_id FROM candidates
+        WHERE CAST(reply_id AS INTEGER) > 0
+          AND EXISTS (SELECT 1 FROM users WHERE user_id = ? AND topic_id = ?)
+        LIMIT 2
+      `).bind(
+        direction,
+        String(sourceChatId),
+        String(replyId),
+        String(targetChatId),
+        String(topicId),
+        String(userId),
+        since,
+        reverse,
+        String(sourceChatId),
+        String(replyId),
+        String(targetChatId),
+        String(topicId),
+        String(userId),
+        since,
+        String(userId),
+        String(topicId)
+      ).all();
+      if (results.length !== 1) return null;
+      const targetId = Number(results[0].reply_id);
+      return Number.isSafeInteger(targetId) && targetId > 0 ? targetId : null;
     },
     async getMessageLink(direction, sourceChatId, sourceMessageId) {
       const row = await db.prepare(`
@@ -1108,24 +1231,6 @@ function createLogger(baseContext = {}, sink = console, options = {}) {
   };
 }
 
-// src/maintenance-service.js
-var DAY_MS = 24 * 60 * 60 * 1e3;
-function createMaintenanceService({ storage }) {
-  async function runRetentionCleanup(now) {
-    const result = await storage.cleanupRetention({
-      updatesBefore: now - 7 * DAY_MS,
-      linksBefore: now - 30 * DAY_MS,
-      auditsBefore: now - 90 * DAY_MS
-    });
-    return {
-      processedUpdates: result.updates,
-      messageLinks: result.links,
-      adminAudits: result.audits
-    };
-  }
-  return { runRetentionCleanup };
-}
-
 // src/app.js
 var logger = createLogger();
 var MAX_REQUEST_BODY_BYTES = 1024 * 1024;
@@ -1393,12 +1498,13 @@ function commandArgument(text, command) {
   return String(text ?? "").replace(pattern, "").trim();
 }
 var noticeKey = {
+  delivery: (userId, status) => `delivery_notice:${userId}:${status}`,
   ban: (userId) => `ban_notice:${userId}`,
   mute: (userId) => `mute_notice:${userId}`,
   cmdHint: (userId) => `cmd_hint:${userId}`,
   cmdUnknown: (userId) => `cmd_unknown:${userId}`
 };
-var ADMIN_COMMAND_PATTERN = /^\/(help|menu|dashboard|sysinfo|system|status|stats|rank|activity|heat|whoami|find|notes|cleanup|listwords|addword|delword|panel|info|ban|unban|close|open|mute|unmute|trust|reset|note|synccommands)(@|\s|$)/i;
+var ADMIN_COMMAND_PATTERN = /^\/(help|menu|dashboard|sysinfo|system|status|stats|rank|activity|heat|pending|whoami|find|notes|cleanup|listwords|addword|delword|panel|info|ban|unban|close|open|mute|unmute|trust|reset|note|synccommands)(@|\s|$)/i;
 function isAdminCommandText(text) {
   return ADMIN_COMMAND_PATTERN.test(String(text ?? ""));
 }
@@ -1725,8 +1831,13 @@ var USER_COPY = {
   adminCommandHint: "\u2139\uFE0F \u8BE5\u6307\u4EE4\u4EC5\u4F9B\u7BA1\u7406\u5458\u5728\u8D85\u7EA7\u7FA4\u8BDD\u9898\u5185\u4F7F\u7528\u3002\u5982\u9700\u8054\u7CFB\u7BA1\u7406\u5458\uFF0C\u76F4\u63A5\u53D1\u9001\u6D88\u606F\u5373\u53EF\u3002",
   /** 普通用户私聊发送未知指令时的一次性提示（每小时节流） */
   unknownCommandHint: "\u2139\uFE0F \u672A\u8BC6\u522B\u7684\u6307\u4EE4\u3002\u53D1\u9001 /help \u67E5\u770B\u53EF\u7528\u529F\u80FD\u3002",
+  deliveryAccepted: "\u{1F4E9} \u6D88\u606F\u5DF2\u8F6C\u4EA4\u5BA2\u670D\uFF0C\u8BF7\u7B49\u5F85\u56DE\u590D\u3002",
+  deliveryRecovered: "\u2705 \u6392\u961F\u7684\u6D88\u606F\u5DF2\u8F6C\u4EA4\u5BA2\u670D\uFF0C\u8BF7\u7B49\u5F85\u56DE\u590D\u3002",
+  deliveryQueued: "\u23F3 \u6D88\u606F\u5DF2\u6392\u961F\uFF0C\u7CFB\u7EDF\u4F1A\u81EA\u52A8\u91CD\u8BD5\uFF0C\u8BF7\u52FF\u91CD\u590D\u53D1\u9001\u3002",
+  deliveryFailed: "\u26A0\uFE0F \u6B64\u6D88\u606F\u672A\u9001\u8FBE\uFF0C\u8BF7\u7A0D\u540E\u91CD\u65B0\u53D1\u9001\u3002",
+  deliveryUnknown: "\u26A0\uFE0F \u6682\u65E0\u6CD5\u786E\u8BA4\u8FD9\u6761\u6D88\u606F\u662F\u5426\u9001\u8FBE\uFF0C\u8BF7\u7B49\u5F85\u56DE\u590D\uFF0C\u907F\u514D\u91CD\u590D\u53D1\u9001\u3002",
   pendingDelivered(count) {
-    return `\u{1F4E9} \u521A\u624D\u7684 <b>${count}</b> \u6761\u6D88\u606F\u5DF2\u5E2E\u60A8\u9001\u8FBE\u7BA1\u7406\u5458\u3002`;
+    return `\u{1F4E9} \u521A\u624D\u7684 <b>${count}</b> \u6761\u6D88\u606F\u5DF2\u8F6C\u4EA4\u5BA2\u670D\u3002`;
   },
   muteUserNotify: "\u{1F507} \u60A8\u5DF2\u88AB\u7BA1\u7406\u5458\u9759\u97F3\uFF0C\u6D88\u606F\u6682\u65F6\u4E0D\u4F1A\u9001\u8FBE\u7BA1\u7406\u5458\u3002",
   unmuteUserNotify: "\u{1F50A} \u60A8\u7684\u9759\u97F3\u5DF2\u53D6\u6D88\uFF0C\u53EF\u4EE5\u7EE7\u7EED\u8054\u7CFB\u7BA1\u7406\u5458\u3002",
@@ -1746,22 +1857,28 @@ var USER_COPY = {
       "\u76F4\u63A5\u53D1\u9001\u6587\u5B57 / \u56FE\u7247 / \u6587\u4EF6\u5373\u53EF\u8054\u7CFB\u7BA1\u7406\u5458\uFF1B\u4E00\u6B21\u53D1\u9001\u591A\u5F20\u56FE\u7247\u4F1A\u6309\u76F8\u518C\u5408\u5E76\u9001\u8FBE\u3002",
       "",
       "<b>\u5E38\u89C1\u95EE\u9898</b>",
-      "\u2022 \u63D0\u793A\u300C\u4EBA\u673A\u9A8C\u8BC1\u300D\u2014 \u70B9\u6309\u94AE\u7B54\u9898\u6216\u6253\u5F00\u7F51\u9875\u5B8C\u6210\uFF0C\u7B54\u5BF9\u540E\u6D88\u606F\u81EA\u52A8\u9001\u8FBE",
+      "\u2022 \u63D0\u793A\u300C\u4EBA\u673A\u9A8C\u8BC1\u300D\u2014 \u70B9\u6309\u94AE\u7B54\u9898\u6216\u6253\u5F00\u7F51\u9875\u5B8C\u6210\uFF0C\u9A8C\u8BC1\u901A\u8FC7\u540E\uFF0C\u673A\u5668\u4EBA\u4F1A\u7EE7\u7EED\u6295\u9012\u5F85\u53D1\u6D88\u606F",
       "\u2022 \u9A8C\u8BC1\u94FE\u63A5\u8FC7\u671F \u2014 \u91CD\u65B0\u53D1\u4E00\u6761\u6D88\u606F\u5373\u53EF\u83B7\u53D6\u65B0\u94FE\u63A5",
       "\u2022 \u63D0\u793A\u300C\u5305\u542B\u8FDD\u89C4\u5185\u5BB9\u300D\u2014 \u4FEE\u6539\u63AA\u8F9E\u540E\u91CD\u65B0\u53D1\u9001",
       `\u2022 \u63D0\u793A\u300C\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\u300D\u2014 \u672C\u6B21\u6D88\u606F\u672A\u9001\u8FBE\uFF0C\u8BF7\u7A0D\u7B49\u7EA6 ${rateLimitMinutes} \u5206\u949F\u518D\u53D1`,
       "\u2022 \u88AB\u9759\u97F3\u6216\u5C01\u7981 \u2014 \u4F1A\u6536\u5230\u5355\u72EC\u901A\u77E5\uFF0C\u8BF7\u7B49\u5F85\u7BA1\u7406\u5458\u5904\u7406",
       "",
       "<b>\u547D\u4EE4</b>",
-      "\u2022 /start \u2014 \u5F00\u59CB\u6216\u91CD\u65B0\u9A8C\u8BC1",
+      "\u2022 /start \u2014 \u67E5\u770B\u5F53\u524D\u9A8C\u8BC1\u72B6\u6001\u6216\u5F00\u59CB\u9A8C\u8BC1",
       "\u2022 /help \u2014 \u672C\u8BF4\u660E",
-      "\u2022 /cancel \u2014 \u53D6\u6D88\u8FDB\u884C\u4E2D\u7684\u64CD\u4F5C\uFF08\u5185\u5BB9\u4E0D\u4F1A\u8F6C\u53D1\u7ED9\u7BA1\u7406\u5458\uFF09",
+      "\u2022 /cancel \u2014 \u4EC5\u4F9B\u7BA1\u7406\u5458\u53D6\u6D88\u8F93\u5165\uFF0C\u4E0D\u4F1A\u64A4\u56DE\u5DF2\u6392\u961F\u7684\u6D88\u606F",
       "",
       "<i>\u8BF7\u52FF\u5728\u6B64\u4F7F\u7528\u7BA1\u7406\u6307\u4EE4\uFF1B\u7BA1\u7406\u64CD\u4F5C\u4EC5\u5728\u8D85\u7EA7\u7FA4\u8BDD\u9898\u5185\u6709\u6548\u3002</i>"
     ].join("\n");
   }
 };
 var ADMIN_COPY = {
+  replyDelivered: "\u2705 \u56DE\u590D\u5DF2\u9001\u8FBE\u7528\u6237\u3002",
+  replyQueued: "\u23F3 Telegram \u9650\u6D41\uFF0C\u56DE\u590D\u5DF2\u6392\u961F\u7B49\u5F85\u91CD\u8BD5\uFF0C\u8BF7\u52FF\u91CD\u590D\u53D1\u9001\u3002",
+  replyFailed: "\u26A0\uFE0F \u56DE\u590D\u672A\u9001\u8FBE\u3002",
+  replyUnconfirmed: "\u26A0\uFE0F \u65E0\u6CD5\u786E\u8BA4\u56DE\u590D\u662F\u5426\u9001\u8FBE\u3002",
+  replyUserUnreachable: "\u26A0\uFE0F \u7528\u6237\u5DF2\u5C4F\u853D\u673A\u5668\u4EBA\uFF0C\u56DE\u590D\u672A\u9001\u8FBE\u3002",
+  replyRateLimitExhausted: "\u26A0\uFE0F \u5DF2\u8FBE\u5230\u91CD\u8BD5\u4E0A\u9650\uFF0C\u56DE\u590D\u672A\u9001\u8FBE\u3002\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
   spamIntercepted(userId, reasonText, { threadId, snippet } = {}) {
     const locateHint = threadId ? "\u5DF2\u53D1\u9001\u5230\u8BE5\u7528\u6237\u8BDD\u9898\uFF0C\u53EF\u5728\u672C\u8BDD\u9898\u5185\u4F7F\u7528 <b>/panel</b> \u64CD\u4F5C\u3002" : "\u8BE5\u7528\u6237\u5C1A\u65E0\u8BDD\u9898\uFF0C\u53EF\u7528 <code>/find UID</code> \u5B9A\u4F4D\u3002";
     return [
@@ -1903,6 +2020,7 @@ ${escapeHtml(existing)}
   /** v1:* 资料卡回调与后台菜单文案 */
   adminMenuTitle: "\u7BA1\u7406\u540E\u53F0",
   cbInvalidOperation: "\u65E0\u6548\u64CD\u4F5C",
+  commandUsage: "\u2139\uFE0F \u547D\u4EE4\u683C\u5F0F\u6709\u8BEF\u3002\u53D1\u9001 /help \u67E5\u770B\u7528\u6CD5\u3002",
   actionFailed: "\u26A0\uFE0F \u65E0\u6CD5\u786E\u8BA4\u64CD\u4F5C\u5B8C\u6210\uFF0C\u8BF7\u68C0\u67E5\u7528\u6237\u72B6\u6001\u3002",
   userNotFound: "\u7528\u6237\u4E0D\u5B58\u5728",
   processed: "\u5DF2\u5904\u7406",
@@ -1928,14 +2046,14 @@ ${escapeHtml(existing)}
   /** 话题内未反查到用户（可定位） */
   threadNotLinked: "\u26A0\uFE0F \u5F53\u524D\u8BDD\u9898\u672A\u5173\u8054\u7528\u6237\uFF08\u8BF7\u5728\u5BF9\u5E94\u7528\u6237 Forum Topic \u5185\u6267\u884C\uFF0C\u6216\u4F7F\u7528 /find\uFF09\u3002",
   /** 话题内未反查到用户（不可定位时的全局命令提示） */
-  threadNotLinkedGlobal: "\u26A0\uFE0F \u5F53\u524D\u8BDD\u9898\u672A\u5173\u8054\u7528\u6237\u3002\u5168\u5C40\u547D\u4EE4\uFF1A/sysinfo /stats /rank /find /notes /help",
+  threadNotLinkedGlobal: "\u26A0\uFE0F \u5F53\u524D\u8BDD\u9898\u672A\u5173\u8054\u7528\u6237\u3002\u5168\u5C40\u547D\u4EE4\uFF1A/pending /sysinfo /stats /rank /find /notes /help",
   /** /find 无参用法提示 */
   findUsage: FIND_USAGE_TEXT,
   /** /find 导航说明卡片（adm:nav:find 与文本命令共用） */
   findNavHelp: [
     "\u{1F50D} <b>\u67E5\u627E\u7528\u6237</b>",
     FIND_USAGE_TEXT,
-    "\u5907\u6CE8: <code>/notes \u5173\u952E\u8BCD</code>",
+    "\u5907\u6CE8: <code>/notes \u5173\u952E\u8BCD</code> \xB7 <code>/notes uid:123456</code>",
     "\u6D3B\u8DC3: <code>/rank</code>"
   ].join("\n"),
   /** listwords 回调不可用时的兜底提示 */
@@ -3169,7 +3287,11 @@ function createAdminActions(deps) {
 // src/verify-copy.js
 var VERIFY_COPY = {
   /** Turnstile 私聊提示 */
-  turnstileChallenge: "\u{1F6E1} <b>\u4EBA\u673A\u9A8C\u8BC1</b>\n\n\u8BF7\u70B9\u51FB\u4E0B\u65B9\u6309\u94AE\u5B8C\u6210\u9A8C\u8BC1\u3002\n\u901A\u8FC7\u540E\u60A8\u521A\u624D\u7684\u6D88\u606F\u4F1A\u81EA\u52A8\u9001\u8FBE\u7BA1\u7406\u5458\u3002",
+  turnstileChallenge: "\u{1F6E1} <b>\u4EBA\u673A\u9A8C\u8BC1</b>\n\n\u8BF7\u70B9\u51FB\u4E0B\u65B9\u6309\u94AE\u5B8C\u6210\u9A8C\u8BC1\u3002\u9A8C\u8BC1\u901A\u8FC7\u540E\uFF0C\u7CFB\u7EDF\u4F1A\u6295\u9012\u6682\u5B58\u7684\u6D88\u606F\u3002\n\u7B49\u5F85\u671F\u95F4\u53EF\u7EE7\u7EED\u4F7F\u7528\u8FD9\u5F20\u9A8C\u8BC1\u5361\u3002",
+  pendingLimit(max) {
+    return `
+\u4EC5\u6682\u5B58\u6700\u8FD1 ${max} \u6761\u6D88\u606F\uFF0C\u66F4\u591A\u5185\u5BB9\u8BF7\u5728\u9A8C\u8BC1\u540E\u53D1\u9001\u3002`;
+  },
   /** 本地题库提示（expireMinutes 由调用方按 VERIFY_EXPIRE_SECONDS 换算注入，防文案与配置漂移） */
   quizChallenge(question, expireMinutes) {
     const minutes = Math.max(1, Math.round(Number(expireMinutes) || 0));
@@ -3177,9 +3299,11 @@ var VERIFY_COPY = {
 
 ${question}
 
-\u8BF7\u70B9\u51FB\u4E0B\u65B9\u6309\u94AE\u4F5C\u7B54\uFF08\u7EA6 ${minutes} \u5206\u949F\u5185\u6709\u6548\uFF09\uFF1B\u7B54\u5BF9\u540E\u6D88\u606F\u4F1A\u81EA\u52A8\u9001\u8FBE\u3002`;
+\u8BF7\u70B9\u51FB\u4E0B\u65B9\u6309\u94AE\u4F5C\u7B54\uFF08\u7EA6 ${minutes} \u5206\u949F\u5185\u6709\u6548\uFF09\uFF1B\u7B54\u5BF9\u540E\u4F1A\u5904\u7406\u6682\u5B58\u7684\u6D88\u606F\u3002`;
   },
   buttonTurnstile: "\u{1F510} \u70B9\u51FB\u9A8C\u8BC1",
+  resumeChallenge: "\u8BF7\u4F7F\u7528\u4E0A\u65B9\u7684\u9A8C\u8BC1\u5361\u3002\u9A8C\u8BC1\u901A\u8FC7\u540E\uFF0C\u673A\u5668\u4EBA\u4F1A\u5904\u7406\u6682\u5B58\u7684\u6D88\u606F\u3002",
+  startVerified: "\u60A8\u5DF2\u901A\u8FC7\u9A8C\u8BC1\u3002\u76F4\u63A5\u53D1\u9001\u6D88\u606F\u5373\u53EF\u8054\u7CFB\u7BA1\u7406\u5458\u3002",
   /** 验证请求触发速率限制（minutes 由调用方按窗口秒数换算，保持口径一致） */
   verifyRateLimited(minutes) {
     return `\u26A0\uFE0F \u9A8C\u8BC1\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7EA6 ${minutes} \u5206\u949F\u540E\u518D\u8BD5\u3002`;
@@ -3192,12 +3316,15 @@ ${question}
   wrongAnswer: "\u274C \u56DE\u7B54\u9519\u8BEF\uFF0C\u8BF7\u518D\u8BD5\u4E00\u6B21",
   successToast: "\u2705 \u9A8C\u8BC1\u901A\u8FC7",
   systemError: "\u26A0\uFE0F \u7CFB\u7EDF\u7E41\u5FD9\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
+  pendingQueued(count) {
+    return `\u23F3 \u8FD8\u6709 <b>${count}</b> \u6761\u6D88\u606F\u5DF2\u6392\u961F\uFF0C\u7CFB\u7EDF\u4F1A\u81EA\u52A8\u91CD\u8BD5\uFF0C\u8BF7\u52FF\u91CD\u590D\u53D1\u9001\u3002`;
+  },
   /** 验证通过后自动送达失败（用户需重发） */
-  pendingSendFailed: "\u26A0\uFE0F \u81EA\u52A8\u9001\u8FBE\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u60A8\u7684\u6D88\u606F\u3002",
-  pendingDeliveryUnconfirmed: "\u26A0\uFE0F \u6682\u65F6\u65E0\u6CD5\u786E\u8BA4\u6D88\u606F\u662F\u5426\u9001\u8FBE\u3002",
+  pendingSendFailed: "\u26A0\uFE0F \u81EA\u52A8\u9001\u8FBE\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u672A\u9001\u8FBE\u7684\u6D88\u606F\u3002",
+  pendingDeliveryUnconfirmed: "\u26A0\uFE0F \u6682\u65F6\u65E0\u6CD5\u786E\u8BA4\u6D88\u606F\u662F\u5426\u9001\u8FBE\u3002\u8BF7\u7B49\u5F85\u56DE\u590D\uFF0C\u907F\u514D\u91CD\u590D\u53D1\u9001\u3002",
   /** 编辑/私聊成功正文 */
   successBody: "\u2705 <b>\u9A8C\u8BC1\u6210\u529F</b>\n\n\u60A8\u73B0\u5728\u53EF\u4EE5\u6B63\u5E38\u5BF9\u8BDD\u4E86\u3002\u76F4\u63A5\u53D1\u6D88\u606F\u5373\u53EF\u8054\u7CFB\u7BA1\u7406\u5458\u3002",
-  successBodyWithPending: "\u2705 <b>\u9A8C\u8BC1\u6210\u529F</b>\n\n\u6B63\u5728\u4E3A\u60A8\u9001\u8FBE\u521A\u624D\u7684\u6D88\u606F\uFF0C\u8BF7\u7A0D\u5019\u2026",
+  successBodyWithPending: "\u2705 <b>\u9A8C\u8BC1\u6210\u529F</b>\n\n\u521A\u624D\u7684\u6D88\u606F\u5DF2\u6392\u961F\uFF0C\u6295\u9012\u7ED3\u679C\u4F1A\u5728\u8FD9\u91CC\u901A\u77E5\u60A8\u3002\u8BF7\u52FF\u91CD\u590D\u53D1\u9001\u3002",
   /** 答错时在题目下追加的提示（编辑消息用） */
   wrongAnswerHint: "\n\n\u26A0\uFE0F \u56DE\u7B54\u4E0D\u6B63\u786E\uFF0C\u8BF7\u518D\u9009\u4E00\u6B21\u3002\u94FE\u63A5\u672A\u8FC7\u671F\u524D\u53EF\u7EE7\u7EED\u5C1D\u8BD5\u3002",
   /** 验证页缺参/未配置时的错误页文案（worker.js 渲染错误页时注入，收拢避免散落） */
@@ -3256,6 +3383,7 @@ function createVerificationModule(deps) {
     secureRandomId: secureRandomId2,
     logger: logger2
   } = deps;
+  const pendingChallenges = /* @__PURE__ */ new WeakMap();
   async function verifyTurnstileToken(token, secretKey, remoteIp) {
     const formData = new URLSearchParams();
     formData.append("secret", secretKey);
@@ -3287,9 +3415,43 @@ function createVerificationModule(deps) {
   }
   async function sendVerificationChallenge(userId, env, pendingMsgId, from = null) {
     if (from) await saveUserProfileSnapshot2(env, userId, from);
+    const hasTurnstile = Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY && env.VERIFICATION_PAGE_URL);
+    const kv = env.TOPIC_MAP;
+    let active = pendingChallenges.get(kv);
+    if (!active) {
+      active = /* @__PURE__ */ new Map();
+      pendingChallenges.set(kv, active);
+    }
+    const key = String(userId);
+    const previous = active.get(key);
+    const issue = async () => {
+      const messageId = pendingMsgId?.id ?? pendingMsgId;
+      if (pendingMsgId?.replyId) await rememberPendingReply(env, userId, messageId, pendingMsgId.replyId);
+      return sendChallenge(userId, env, messageId, hasTurnstile);
+    };
+    const challenge = previous ? previous.then(issue, issue) : issue();
+    active.set(key, challenge);
+    try {
+      return await challenge;
+    } finally {
+      if (active.get(key) === challenge) active.delete(key);
+    }
+  }
+  async function rememberPendingReply(env, userId, messageId, replyId) {
+    const key = `pending_quotes:${userId}`;
+    try {
+      const stored = await safeGetJSON2(env, key, []);
+      const entries = Array.isArray(stored) ? stored.filter((entry) => entry?.id !== messageId) : [];
+      const quotes = [...entries, { id: messageId, replyId }].slice(-config.PENDING_MAX_MESSAGES);
+      await env.TOPIC_MAP.put(key, JSON.stringify(quotes), { expirationTtl: config.TURNSTILE_VERIFY_TTL });
+    } catch (error) {
+      logger2.warn("pending_quote_write_failed", { userId, error: error?.name });
+    }
+  }
+  async function sendChallenge(userId, env, pendingMsgId, hasTurnstile) {
     const writtenKeys = [];
     try {
-      return await _sendVerificationChallengeInner(userId, env, pendingMsgId, writtenKeys);
+      return await sendOrReuseChallenge(userId, env, pendingMsgId, writtenKeys, hasTurnstile);
     } catch (e) {
       logger2.error("verification_challenge_failed", e, { userId });
       for (const key of writtenKeys) {
@@ -3301,9 +3463,22 @@ function createVerificationModule(deps) {
       throw e;
     }
   }
-  async function _sendVerificationChallengeInner(userId, env, pendingMsgId, writtenKeys) {
+  function hasPendingId(pending, item) {
+    return pending.some((entry) => (entry?.id ?? entry) === (item?.id ?? item));
+  }
+  async function sendOrReuseChallenge(userId, env, pendingMsgId, writtenKeys, hasTurnstile) {
     const existingChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
-    if (existingChallenge) {
+    if (hasTurnstile && existingChallenge?.startsWith("turnstile:")) {
+      const code = existingChallenge.slice("turnstile:".length);
+      if (await env.TOPIC_MAP.get(`turnstile_code:${code}`) === String(userId)) {
+        if (pendingMsgId) {
+          await addTurnstilePendingMessage(userId, env, pendingMsgId);
+        } else {
+          await tgCall2(env, "sendMessage", { chat_id: userId, text: VERIFY_COPY.resumeChallenge });
+        }
+        return true;
+      }
+    } else if (existingChallenge && !existingChallenge.startsWith("turnstile:")) {
       const chalKey = `chal:${existingChallenge}`;
       const state = await safeGetJSON2(env, chalKey, null);
       if (!state || state.userId !== userId) {
@@ -3316,7 +3491,7 @@ function createVerificationModule(deps) {
           } else if (state.pending) {
             pendingIds = [state.pending];
           }
-          if (!pendingIds.includes(pendingMsgId)) {
+          if (!hasPendingId(pendingIds, pendingMsgId)) {
             pendingIds.push(pendingMsgId);
             if (pendingIds.length > config.PENDING_MAX_MESSAGES) {
               pendingIds = pendingIds.slice(pendingIds.length - config.PENDING_MAX_MESSAGES);
@@ -3325,6 +3500,8 @@ function createVerificationModule(deps) {
             delete state.pending;
             await env.TOPIC_MAP.put(chalKey, JSON.stringify(state), { expirationTtl: config.VERIFY_EXPIRE_SECONDS });
           }
+        } else {
+          await tgCall2(env, "sendMessage", { chat_id: userId, text: VERIFY_COPY.resumeChallenge });
         }
         logger2.debug("verification_duplicate_skipped", { userId, verifyId: existingChallenge, hasPending: !!pendingMsgId });
         return true;
@@ -3338,7 +3515,6 @@ function createVerificationModule(deps) {
       });
       return false;
     }
-    const hasTurnstile = !!(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY && env.VERIFICATION_PAGE_URL);
     if (hasTurnstile) {
       await sendTurnstileChallenge(userId, env, pendingMsgId, writtenKeys);
     } else {
@@ -3346,35 +3522,26 @@ function createVerificationModule(deps) {
     }
     return true;
   }
+  async function addTurnstilePendingMessage(userId, env, pendingMsgId) {
+    const pendingKey = `pending_turnstile:${userId}`;
+    const stored = await safeGetJSON2(env, pendingKey, null);
+    const pendingIds = Array.isArray(stored) ? stored : [];
+    if (hasPendingId(pendingIds, pendingMsgId)) return;
+    const updated = [...pendingIds, pendingMsgId].slice(-config.PENDING_MAX_MESSAGES);
+    await env.TOPIC_MAP.put(pendingKey, JSON.stringify(updated), { expirationTtl: config.TURNSTILE_VERIFY_TTL });
+  }
   async function sendTurnstileChallenge(userId, env, pendingMsgId, writtenKeys) {
     const verifyCode = generateVerifyCode();
     const verifyUrl = `${env.VERIFICATION_PAGE_URL}/verify?code=${verifyCode}&uid=${userId}`;
     await env.TOPIC_MAP.put(`turnstile_code:${verifyCode}`, String(userId), { expirationTtl: config.TURNSTILE_VERIFY_TTL });
     writtenKeys.push(`turnstile_code:${verifyCode}`);
-    if (pendingMsgId) {
-      const pendingKey = `pending_turnstile:${userId}`;
-      let pendingIds = [];
-      try {
-        const raw = await env.TOPIC_MAP.get(pendingKey);
-        if (raw) pendingIds = JSON.parse(raw);
-      } catch {
-      }
-      if (!Array.isArray(pendingIds)) pendingIds = [];
-      if (!pendingIds.includes(pendingMsgId)) {
-        pendingIds.push(pendingMsgId);
-        if (pendingIds.length > config.PENDING_MAX_MESSAGES) {
-          pendingIds = pendingIds.slice(pendingIds.length - config.PENDING_MAX_MESSAGES);
-        }
-        await env.TOPIC_MAP.put(pendingKey, JSON.stringify(pendingIds), { expirationTtl: config.TURNSTILE_VERIFY_TTL });
-        writtenKeys.push(pendingKey);
-      }
-    }
+    if (pendingMsgId) await addTurnstilePendingMessage(userId, env, pendingMsgId);
     await env.TOPIC_MAP.put(`user_challenge:${userId}`, `turnstile:${verifyCode}`, { expirationTtl: config.TURNSTILE_VERIFY_TTL });
     writtenKeys.push(`user_challenge:${userId}`);
     logger2.info("turnstile_verification_sent", { userId, verifyCode });
     const verifyMsg = await tgCall2(env, "sendMessage", {
       chat_id: userId,
-      text: VERIFY_COPY.turnstileChallenge,
+      text: VERIFY_COPY.turnstileChallenge + VERIFY_COPY.pendingLimit(config.PENDING_MAX_MESSAGES),
       parse_mode: "HTML",
       reply_markup: {
         inline_keyboard: [[
@@ -3418,7 +3585,7 @@ function createVerificationModule(deps) {
     const quizMsg = await tgCall2(env, "sendMessage", {
       chat_id: userId,
       // 有效期分钟数按 VERIFY_EXPIRE_SECONDS 换算注入，避免文案与配置漂移
-      text: VERIFY_COPY.quizChallenge(escapeHtml(challenge.question), config.VERIFY_EXPIRE_SECONDS / 60),
+      text: VERIFY_COPY.quizChallenge(escapeHtml(challenge.question), config.VERIFY_EXPIRE_SECONDS / 60) + VERIFY_COPY.pendingLimit(config.PENDING_MAX_MESSAGES),
       parse_mode: "HTML",
       reply_markup: keyboard
     });
@@ -3542,23 +3709,38 @@ function createVerificationModule(deps) {
     }
   }
   async function preparePendingMessages(userId, pendingIds, env) {
-    const limited = [...new Set((Array.isArray(pendingIds) ? pendingIds : []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))].slice(-config.PENDING_MAX_MESSAGES).sort((left, right) => left - right);
+    const references = /* @__PURE__ */ new Map();
+    for (const item of Array.isArray(pendingIds) ? pendingIds : []) {
+      const id = Number(item?.id ?? item);
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      const replyId = item?.replyId;
+      references.set(id, Number.isSafeInteger(replyId) && replyId > 0 ? replyId : void 0);
+    }
+    const limited = [...references.keys()].slice(-config.PENDING_MAX_MESSAGES).sort((a, b) => a - b);
+    if (!limited.length) return [];
+    const stored = await safeGetJSON2(env, `pending_quotes:${userId}`, []);
+    const quotes = /* @__PURE__ */ new Map();
+    for (const item of Array.isArray(stored) ? stored : []) {
+      if (Number.isSafeInteger(item?.replyId) && item.replyId > 0) quotes.set(item.id, item.replyId);
+    }
     const prepared = [];
-    for (const pendingId of limited) {
-      if (await env.TOPIC_MAP.get(`forwarded:${userId}:${pendingId}`)) continue;
-      const key = await enqueueVerificationReplay2(env, userId, pendingId);
+    for (const id of limited) {
+      if (await env.TOPIC_MAP.get(`forwarded:${userId}:${id}`)) continue;
+      const key = await enqueueVerificationReplay2(env, userId, id, quotes.get(id) ?? references.get(id));
       if (key) prepared.push(key);
     }
     return prepared;
   }
   async function forwardPendingMessages(userId, pending, env) {
     let forwardedCount = 0;
+    let queuedCount = 0;
     let failedCount = 0;
     let unknownCount = 0;
     for (const key of pending) {
       try {
         const result = await runVerificationReplay2(env, key);
         if (result.status === "delivered" && !result.duplicate) forwardedCount++;
+        if (result.status === "queued") queuedCount++;
         if (result.status === "failed") failedCount++;
         if (result.status === "unknown") unknownCount++;
       } catch (error) {
@@ -3566,18 +3748,17 @@ function createVerificationModule(deps) {
         unknownCount++;
       }
     }
-    if (forwardedCount) {
+    const summary = [];
+    if (forwardedCount) summary.push(USER_COPY.pendingDelivered(forwardedCount));
+    if (queuedCount) summary.push(VERIFY_COPY.pendingQueued(queuedCount));
+    if (failedCount) summary.push(VERIFY_COPY.pendingSendFailed);
+    if (unknownCount) summary.push(VERIFY_COPY.pendingDeliveryUnconfirmed);
+    if (summary.length) {
       await tgCall2(env, "sendMessage", {
         chat_id: Number(userId),
-        text: USER_COPY.pendingDelivered(forwardedCount),
+        text: summary.join("\n"),
         parse_mode: "HTML"
       });
-    }
-    if (failedCount) {
-      await tgCall2(env, "sendMessage", { chat_id: Number(userId), text: VERIFY_COPY.pendingSendFailed });
-    }
-    if (unknownCount) {
-      await tgCall2(env, "sendMessage", { chat_id: Number(userId), text: VERIFY_COPY.pendingDeliveryUnconfirmed });
     }
   }
   return {
@@ -3634,6 +3815,14 @@ function createDeliveryStore(db) {
     async get(key) {
       return db.prepare("SELECT * FROM delivery_jobs WHERE job_key = ?").bind(key).first();
     },
+    async setReceiptMessage(key, messageId) {
+      return db.prepare(`
+        UPDATE delivery_jobs
+        SET destination = json_set(destination, '$.receiptMessageId', ?)
+        WHERE job_key = ? AND kind = 'reference'
+        RETURNING state, error_code, json_extract(destination, '$.deliveryStatus') AS delivery_status
+      `).bind(messageId, key).first();
+    },
     async due(now, limit = 10) {
       const { results } = await db.prepare(`
         SELECT job_key FROM delivery_jobs
@@ -3674,12 +3863,23 @@ function createDeliveryStore(db) {
       const terminal = result.status === "delivered" ? "done" : "failed";
       const update = await db.prepare(`
         UPDATE delivery_jobs
-        SET last_failed = CASE WHEN ? = 'failed' THEN inflight ELSE last_failed END,
+        SET destination = CASE WHEN kind = 'reference' THEN json_set(destination, '$.deliveryStatus', ?)
+              ELSE destination END,
+            last_failed = CASE WHEN ? = 'failed' THEN inflight ELSE last_failed END,
             error_code = CASE WHEN ? = 'failed' THEN ? WHEN last_failed IS NOT NULL THEN error_code END,
             inflight = NULL, claimed_at = NULL, updated_at = ?, attempts = 0,
             due_at = pending_due_at, state = CASE WHEN pending = '{}' THEN ? ELSE 'ready' END
         WHERE job_key = ? AND state = 'running' AND claimed_at = ?
-      `).bind(terminal, terminal, result.code ?? null, now, terminal, job.key, job.claimedAt).run();
+      `).bind(
+        result.status === "retryable" ? "failed" : result.status,
+        terminal,
+        terminal,
+        result.code ?? null,
+        now,
+        terminal,
+        job.key,
+        job.claimedAt
+      ).run();
       return update.meta?.changes ? terminal : "skipped";
     },
     async recoverInterrupted(now) {
@@ -3698,8 +3898,8 @@ function createDeliveryStore(db) {
 }
 
 // src/delivery-runner.js
-function createDeliveryRunner({ deliver, onFailure, logger: logger2 }) {
-  async function run(env, key, { reportFailure = true } = {}) {
+function createDeliveryRunner({ deliver, onOutcome, logger: logger2 }) {
+  async function run(env, key, { reportOutcome = true } = {}) {
     const store = createDeliveryStore(env.TG_BOT_DB);
     const job = await store.claim(key, Date.now());
     if (!job) return;
@@ -3715,7 +3915,13 @@ function createDeliveryRunner({ deliver, onFailure, logger: logger2 }) {
     if (state === "failed") {
       if (result.status === "retryable") result = { status: "failed", code: result.code };
       logger2.warn("delivery_job_failed", { kind: job.kind, code: result.code, attempts: job.attempts });
-      if (reportFailure) await onFailure(env, job, result);
+    }
+    if (reportOutcome && state !== "retry") {
+      try {
+        await onOutcome(env, job, result);
+      } catch (error) {
+        logger2.warn("delivery_receipt_failed", { kind: job.kind, error: error?.message });
+      }
     }
     return state === "retry" ? { status: "queued" } : result;
   }
@@ -3743,9 +3949,18 @@ function deliveryFailure(response) {
   const status = code === "rate_limited" ? "retryable" : ["network", "timeout", "parse_error", "server_error"].includes(code) ? "unknown" : "failed";
   return { status, code, retryAfter: response.parameters?.retry_after };
 }
+function sourceReplyId(message) {
+  const reply = message.reply_to_message;
+  if (!Number.isSafeInteger(reply?.message_id) || reply.message_id <= 0) return null;
+  if (reply.chat?.id != null && String(reply.chat.id) !== String(message.chat.id)) return null;
+  if (reply.message_thread_id != null && reply.message_thread_id !== message.message_thread_id) return null;
+  return reply.message_id;
+}
 function createMessageDelivery({ tgCall: tgCall2, saveLink, logger: logger2 }) {
   async function confirm(env, link) {
-    if (link.targetMessageId == null) return { status: "unknown", code: "missing_target_message_id" };
+    if (!Number.isSafeInteger(link.targetMessageId) || link.targetMessageId <= 0) {
+      return { status: "unknown", code: "missing_target_message_id" };
+    }
     try {
       await saveLink(env, link);
       return { status: "delivered" };
@@ -3757,16 +3972,41 @@ function createMessageDelivery({ tgCall: tgCall2, saveLink, logger: logger2 }) {
       return { status: "unknown", code: "link_write_failed" };
     }
   }
-  async function copy(env, link) {
-    const result = await tgCall2(env, "copyMessage", withMessageThreadId({
+  async function resolveReply(env, link) {
+    const { direction, message, targetChatId, userId, topicId } = link;
+    const replyId = sourceReplyId(message);
+    if (!replyId) return null;
+    try {
+      return await createD1Storage(env.TG_BOT_DB).resolveReplyTarget({
+        direction,
+        sourceChatId: message.chat.id,
+        targetChatId,
+        userId,
+        topicId,
+        replyId
+      });
+    } catch (error) {
+      logger2.warn("reply_lookup_failed", { direction, error: error?.name });
+      return null;
+    }
+  }
+  async function copy(env, link, replyId = null) {
+    const body = withMessageThreadId({
       chat_id: link.targetChatId,
       from_chat_id: link.message.chat.id,
       message_id: link.message.message_id
-    }, link.direction === "user_to_admin" ? link.topicId : void 0));
+    }, link.direction === "user_to_admin" ? link.topicId : void 0);
+    let result = await tgCall2(env, "copyMessage", replyId ? {
+      ...body,
+      reply_parameters: { message_id: replyId, allow_sending_without_reply: true }
+    } : body);
+    if (replyId && !result.ok && result.error_code === 400 && /(?:message to be replied(?: to)?|reply message|replied message) not found|reply_message_id_invalid/i.test(result.description)) {
+      result = await tgCall2(env, "copyMessage", body);
+    }
     if (!result.ok) return { ...deliveryFailure(result), response: result };
     return confirm(env, { ...link, targetMessageId: result.result?.message_id });
   }
-  return { confirm, copy };
+  return { confirm, copy, resolveReply };
 }
 function updateDeliveryResult(result) {
   if (["failed", "unknown", "retryable"].includes(result?.status)) {
@@ -4073,7 +4313,7 @@ function rankMedal(index0) {
   if (index0 === 2) return "\u{1F949}";
   return `${index0 + 1}.`;
 }
-function displayUserLabel2(u) {
+function displayUserLabel(u) {
   if (!u || typeof u !== "object") return "\u672A\u77E5";
   const name = [u.firstName, u.lastName].filter(Boolean).join(" ").trim();
   if (name) return name;
@@ -4302,7 +4542,7 @@ function buildUserJumpKeyboard(users, { includeMenu = true, columns = 2 } = {}) 
   const rows = [];
   for (let i = 0; i < list.length; i += cols) {
     const chunk = list.slice(i, i + cols).map((u) => {
-      const label = truncateLabel(displayUserLabel2(u), cols === 1 ? 24 : 14);
+      const label = truncateLabel(displayUserLabel(u), cols === 1 ? 24 : 14);
       return {
         text: `\u{1F464} ${label}`,
         callback_data: `adm:u:panel:${u.userId}`
@@ -4329,7 +4569,7 @@ function formatRankingBlock(rankingUsers, { withCount = true, now = Date.now() }
   }
   const lines = [];
   rankingUsers.slice(0, 10).forEach((u, i) => {
-    const label = displayUserLabel2(u);
+    const label = displayUserLabel(u);
     const name = escapeHtml(label);
     const un = shouldAppendUsername(u, label) ? ` @${escapeHtml(u.username)}` : "";
     const cnt = withCount && u.count != null ? ` \xB7 <b>${u.count}</b> \u6761` : "";
@@ -4354,8 +4594,10 @@ function formatCompareLine(label, todayVal, ydayVal) {
   const y = Number(ydayVal) || 0;
   return `  ${label}  <b>${t}</b>  <i>\u8F83\u6628 ${escapeHtml(formatDelta(t, y))}</i>`;
 }
-function buildAdminHomeKeyboard(isOwner = false) {
+function buildAdminHomeKeyboard(isOwner = false, pendingCount = null) {
+  const pending = pendingCount == null ? "\u23F3 \u5F85\u56DE\u590D" : `\u23F3 \u5F85\u56DE\u590D \xB7 ${pendingCount}`;
   const rows = [
+    [{ text: pending, callback_data: "adm:pending:0" }],
     [
       { text: "\u{1F5A5} \u7CFB\u7EDF", callback_data: "adm:nav:sysinfo" },
       { text: "\u{1F4CA} \u4ECA\u65E5", callback_data: "adm:nav:stats" },
@@ -4363,7 +4605,7 @@ function buildAdminHomeKeyboard(isOwner = false) {
     ],
     [
       { text: "\u{1F50D} \u67E5\u627E\u7528\u6237", callback_data: "adm:nav:find" },
-      { text: "\u{1F50E} \u641C\u5907\u6CE8", callback_data: "adm:nav:notes" },
+      { text: "\u{1F50E} \u5907\u6CE8\u5217\u8868", callback_data: "adm:nav:notes" },
       { text: "\u{1F4DD} \u8BCD\u5E93", callback_data: "adm:nav:listwords" }
     ],
     [
@@ -4376,6 +4618,46 @@ function buildAdminHomeKeyboard(isOwner = false) {
     rows.push([{ text: "\u{1F4E1} \u540C\u6B65 Bot \u83DC\u5355", callback_data: "adm:nav:synccommands" }]);
   }
   return { inline_keyboard: rows };
+}
+var PENDING_PAGE_SIZE = 6;
+function waitingTime(since, now) {
+  const minutes = Math.max(0, Math.floor((now - since) / 6e4));
+  if (minutes < 1) return "\u521A\u521A";
+  if (minutes < 60) return `${minutes} \u5206\u949F`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} \u5C0F\u65F6${minutes % 60 ? ` ${minutes % 60} \u5206` : ""}`;
+  return `${Math.floor(hours / 24)} \u5929${hours % 24 ? ` ${hours % 24} \u5C0F\u65F6` : ""}`;
+}
+function buildPendingPage(groupId, { total, users }, page, now = Date.now()) {
+  const group = /^-100([1-9]\d*)$/.exec(String(groupId))?.[1];
+  const validId = (id) => /^[1-9]\d{0,19}$/.test(String(id));
+  const pages = Math.max(1, Math.ceil(total / PENDING_PAGE_SIZE));
+  const lines = ["\u23F3 <b>\u5F85\u56DE\u590D</b>", SEP_LINE];
+  const rows = [];
+  if (total == null) {
+    lines.push("\u6682\u65F6\u65E0\u6CD5\u52A0\u8F7D\u5F85\u56DE\u590D\u5217\u8868\u3002\u8BF7\u7A0D\u540E\u5237\u65B0\u3002");
+  } else if (total === 0) {
+    lines.push("\u2705 \u6682\u65E0\u5F85\u56DE\u590D\u7684\u4F1A\u8BDD\u3002");
+  } else {
+    lines.push(`${total} \u4EBA \xB7 \u7B2C ${page + 1}/${pages} \u9875 \xB7 \u7B49\u5F85\u6700\u4E45\u7684\u6392\u5728\u524D\u9762`);
+    lines.push("\u70B9\u51FB\u59D3\u540D\u8DF3\u5230\u9996\u6761\u5F85\u56DE\u590D\u6D88\u606F\u3002\u5BA2\u670D\u56DE\u590D\u9001\u8FBE\u540E\uFF0C\u5237\u65B0\u5373\u53EF\u79FB\u9664\u3002");
+    for (const user of users) {
+      const label = truncateLabel(displayUserLabel(user).replace(/[\r\n]/g, " "), 16);
+      const wait = waitingTime(user.waitingSince, now);
+      const text = `${label} \xB7 ${wait} \xB7 ${user.pendingCount} \u6761`;
+      if (group && validId(user.topicId) && validId(user.firstMessageId)) {
+        rows.push([{ text: `\u{1F4AC} ${text}`, url: `https://t.me/c/${group}/${user.topicId}/${user.firstMessageId}` }]);
+      } else if (validId(user.userId)) {
+        rows.push([{ text: `\u{1F464} ${text}`, callback_data: `adm:u:panel:${user.userId}` }]);
+      }
+    }
+  }
+  const nav = [];
+  if (page > 0) nav.push({ text: "\u25C0 \u4E0A\u4E00\u9875", callback_data: `adm:pending:${page - 1}` });
+  nav.push({ text: "\u{1F504} \u5237\u65B0", callback_data: `adm:pending:${page}` });
+  if (page + 1 < pages) nav.push({ text: "\u4E0B\u4E00\u9875 \u25B6", callback_data: `adm:pending:${page + 1}` });
+  rows.push(nav, [{ text: "\u{1F3E0} \u83DC\u5355", callback_data: "adm:nav:menu" }]);
+  return { text: lines.join("\n"), markup: { inline_keyboard: rows } };
 }
 function buildBanConfirmKeyboard(userId) {
   const id = String(userId);
@@ -4546,13 +4828,14 @@ function createAdminCommandHandlers(deps) {
 
 <b>\u63A8\u8350\u7528\u6CD5</b>
 \u2022 <code>/menu</code> \u2014 \u6309\u94AE\u9996\u9875\uFF08\u6700\u7701\u4E8B\uFF09
+\u2022 <code>/pending</code> \u2014 \u6309\u7B49\u5F85\u65F6\u957F\u67E5\u770B\u5F85\u56DE\u590D\u4F1A\u8BDD\uFF0C\u70B9\u59D3\u540D\u8FDB\u5165\u8BDD\u9898
 \u2022 \u7528\u6237\u8BDD\u9898\u5185 <code>/panel</code> \u6216 <code>/info</code> \u2014 \u4E00\u952E\u64CD\u4F5C
 \u2022 <code>/sysinfo</code> / <code>/rank</code> \u2014 \u7CFB\u7EDF\u4E0E\u4ECA\u65E5\u6D3B\u8DC3\u770B\u677F
 \u2022 \u7EDF\u8BA1\u300C\u4ECA\u65E5\u300D\u6309 <b>\u4E2D\u56FD\u65F6\u95F4 CST</b> \u65E5\u5207
 
 <b>\u5168\u5C40\u547D\u4EE4</b>
-/menu /sysinfo /stats /rank /whoami
-/find \u8BCD \xB7 /notes \u5173\u952E\u8BCD
+/menu /pending /sysinfo /stats /rank /whoami
+/find \u8BCD \xB7 /notes \u5173\u952E\u8BCD \xB7 /notes uid:123456
 /cleanup /listwords /addword /delword
 /synccommands <i>(Owner)</i>
 
@@ -4571,6 +4854,12 @@ function createAdminCommandHandlers(deps) {
     });
   }
   async function handleMenuCommand(env, threadId, senderId) {
+    let count = null;
+    try {
+      count = await createD1Storage2(env.TG_BOT_DB).countPendingReplies(env.SUPERGROUP_ID);
+    } catch (error) {
+      recordSystemError2("pending_count_failed", error, {}, env);
+    }
     const text = [
       `\u{1F3E0} <b>\u7BA1\u7406\u83DC\u5355</b> \xB7 v${GATEWAY_VERSION2}`,
       SEP_LINE,
@@ -4586,7 +4875,7 @@ function createAdminCommandHandlers(deps) {
       message_thread_id: threadId,
       text,
       parse_mode: "HTML",
-      reply_markup: buildAdminHomeKeyboard(isOwnerUser2(env, senderId))
+      reply_markup: buildAdminHomeKeyboard(isOwnerUser2(env, senderId), count)
     });
   }
   const KV_COUNT_MAX_PAGES = 20;
@@ -4886,35 +5175,44 @@ function createAdminCommandHandlers(deps) {
         ].filter(Boolean)
       };
     }
-    if (opts.edit?.chatId && opts.edit?.messageId) {
-      const res = await tgCall2(env, "editMessageText", {
-        chat_id: opts.edit.chatId,
-        message_id: opts.edit.messageId,
-        text,
-        parse_mode: "HTML",
-        disable_web_page_preview: true,
-        reply_markup: markup
-      });
-      if (!res?.ok) {
-        await tgCall2(env, "sendMessage", {
-          chat_id: env.SUPERGROUP_ID,
-          message_thread_id: threadId,
-          text,
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-          reply_markup: markup
-        });
-      }
-      return;
-    }
-    await tgCall2(env, "sendMessage", {
-      chat_id: env.SUPERGROUP_ID,
-      message_thread_id: threadId,
+    return sendDashboardPage(env, threadId, { text, markup }, opts.edit);
+  }
+  async function sendDashboardPage(env, threadId, { text, markup }, edit) {
+    const content = {
       text,
       parse_mode: "HTML",
       disable_web_page_preview: true,
       reply_markup: markup
+    };
+    if (edit?.chatId && edit?.messageId) {
+      const res = await tgCall2(env, "editMessageText", {
+        chat_id: edit.chatId,
+        message_id: edit.messageId,
+        ...content
+      });
+      if (res?.ok || res?.description?.toLowerCase().includes("message is not modified")) return;
+    }
+    await tgCall2(env, "sendMessage", {
+      chat_id: env.SUPERGROUP_ID,
+      message_thread_id: threadId,
+      ...content
     });
+  }
+  async function handlePendingCommand(env, threadId, { page = 0, edit = null } = {}) {
+    let result;
+    try {
+      const storage = createD1Storage2(env.TG_BOT_DB);
+      const load = (index) => storage.listPendingReplies(env.SUPERGROUP_ID, index * PENDING_PAGE_SIZE, PENDING_PAGE_SIZE);
+      result = await load(page);
+      if (page > 0 && !result.users.length) {
+        page = Math.max(0, Math.ceil(result.total / PENDING_PAGE_SIZE) - 1);
+        if (result.total) result = await load(page);
+      }
+    } catch (error) {
+      recordSystemError2("pending_list_failed", error, {}, env);
+      result = { total: null, users: [] };
+    }
+    return sendDashboardPage(env, threadId, buildPendingPage(env.SUPERGROUP_ID, result, page), edit);
   }
   async function handleStatsCommand(env, threadId) {
     await handleSysinfoCommand(env, threadId, { page: "stats" });
@@ -4924,7 +5222,8 @@ function createAdminCommandHandlers(deps) {
   }
   async function handleNotesCommand(env, threadId, queryText = "") {
     const q = commandArgument(queryText, "notes");
-    if (!env.TOPIC_MAP?.list) {
+    const kv = env.TOPIC_MAP;
+    if (!kv?.list) {
       await tgCall2(env, "sendMessage", {
         chat_id: env.SUPERGROUP_ID,
         message_thread_id: threadId,
@@ -4932,33 +5231,40 @@ function createAdminCommandHandlers(deps) {
       });
       return;
     }
+    const uid = /^uid:\s*(\d{1,20})$/i.exec(q)?.[1];
     const needle = q.toLowerCase();
+    const usage = "<code>/notes \u5173\u952E\u8BCD</code> \u641C\u6B63\u6587 \xB7 <code>/notes uid:123456</code> \u67E5 UID";
+    const displayQuery = escapeHtml(q.slice(0, 100));
     const matches = [];
-    let cursor;
-    let pages = 0;
+    const maxMatches = 12;
     const maxPages = 12;
+    let truncated = false;
     try {
-      do {
-        const result = await env.TOPIC_MAP.list({ prefix: "note:", cursor, limit: 100 });
-        const batchKeys = (result.keys || []).map((key) => String(key.name || "")).filter((name) => {
-          const uid = name.slice(5);
-          return uid && (!needle || uid.includes(needle));
-        });
-        for (let i = 0; i < batchKeys.length && matches.length < 12; i += 20) {
-          const chunk = batchKeys.slice(i, i + 20);
-          const notes = await Promise.all(chunk.map((name) => env.TOPIC_MAP.get(name)));
-          for (let j = 0; j < chunk.length && matches.length < 12; j += 1) {
-            const note = notes[j];
-            if (!note) continue;
-            const userId = String(chunk[j]).slice(5);
-            const noteStr = String(note);
-            if (needle && !noteStr.toLowerCase().includes(needle)) continue;
-            matches.push({ userId, note: noteStr });
+      if (uid) {
+        const note = await kv.get(`note:${uid}`);
+        if (note) matches.push({ userId: uid, note });
+      } else {
+        let cursor;
+        for (let page = 0; page < maxPages; page++) {
+          const result = await kv.list({ prefix: "note:", cursor, limit: needle ? 100 : maxMatches + 1 });
+          const keys = (result.keys || []).map((key) => key.name).filter((name) => /^note:\d{1,20}$/.test(name));
+          if (keys.length) {
+            const notes = await kv.get(keys);
+            for (const name of keys) {
+              const note = notes.get(name);
+              if (!note || !note.toLowerCase().includes(needle)) continue;
+              if (matches.length === maxMatches) {
+                truncated = true;
+                break;
+              }
+              matches.push({ userId: name.slice(5), note });
+            }
           }
+          if (truncated || result.list_complete) break;
+          cursor = result.cursor;
+          if (page + 1 === maxPages) truncated = true;
         }
-        cursor = result.list_complete ? void 0 : result.cursor;
-        pages += 1;
-      } while (cursor && pages < maxPages && matches.length < 12);
+      }
     } catch (e) {
       recordSystemError2("notes_search_failed", e, {}, env);
       await tgCall2(env, "sendMessage", {
@@ -4973,10 +5279,11 @@ function createAdminCommandHandlers(deps) {
       await tgCall2(env, "sendMessage", {
         chat_id: env.SUPERGROUP_ID,
         message_thread_id: threadId,
-        text: q ? `\u{1F50E} \u672A\u627E\u5230\u542B\u300C${escapeHtml(q)}\u300D\u7684\u5907\u6CE8
-
-\u7528\u6CD5: <code>/notes \u5173\u952E\u8BCD</code>
-\u4E5F\u53EF: <code>/find ${escapeHtml(q)}</code> \u627E\u7528\u6237` : "\u{1F4DD} \u6682\u65E0\u5907\u6CE8\u3002\n\u5728\u7528\u6237\u8BDD\u9898\u5185\u7528 <code>/note \u5185\u5BB9</code> \u6DFB\u52A0\uFF0C\u518D\u7528 <code>/notes \u5173\u952E\u8BCD</code> \u68C0\u7D22\u3002",
+        text: [
+          uid ? `\u{1F50E} UID <code>${uid}</code> \u6682\u65E0\u5907\u6CE8\u3002` : q ? `\u{1F50E} ${truncated ? "\u5DF2\u626B\u63CF\u8303\u56F4\u5185" : ""}\u672A\u627E\u5230\u542B\u300C${displayQuery}\u300D\u7684\u5907\u6CE8\u3002` : "\u{1F4DD} \u6682\u65E0\u5907\u6CE8\u3002\u5728\u7528\u6237\u8BDD\u9898\u5185\u7528 <code>/note \u5185\u5BB9</code> \u6DFB\u52A0\u3002",
+          "",
+          usage
+        ].join("\n"),
         parse_mode: "HTML",
         reply_markup: buildAdminHomeKeyboard(false)
       });
@@ -4990,21 +5297,24 @@ function createAdminCommandHandlers(deps) {
       } catch {
       }
     }
-    const truncated = matches.length >= 12 || Boolean(cursor);
     const lines = [
-      `\u{1F50E} <b>\u5907\u6CE8\u641C\u7D22</b>${q ? ` \xB7 \u300C${escapeHtml(q)}\u300D` : " \xB7 \u6700\u8FD1"}`,
-      `\u5171 ${matches.length} \u6761${truncated ? "\uFF08\u5DF2\u622A\u65AD\uFF0C\u53EF\u52A0\u5173\u952E\u8BCD\u7F29\u5C0F\uFF09" : ""}`,
+      q ? `\u{1F50E} <b>\u5907\u6CE8\u641C\u7D22</b> \xB7 \u300C${displayQuery}\u300D` : "\u{1F50E} <b>\u5907\u6CE8\u5217\u8868</b>",
+      `\u663E\u793A ${matches.length} \u6761${truncated ? "\uFF08\u7ED3\u679C\u6709\u9650\uFF0C\u53EF\u7F29\u5C0F\u5173\u952E\u8BCD\u6216\u6309 UID \u67E5\u627E\uFF09" : ""}`,
       SEP_LINE
     ];
     const jumpUsers = [];
     for (const m of matches) {
       const u = userMap.get(m.userId) || { userId: m.userId };
       jumpUsers.push(u);
-      const label = escapeHtml(displayUserLabel(u));
-      lines.push(`\u2022 ${label} \xB7 <code>${escapeHtml(m.userId)}</code>`);
-      lines.push(`  \u{1F4DD} ${escapeHtml(m.note.slice(0, 120))}${m.note.length > 120 ? "\u2026" : ""}`);
+      const label = displayUserLabel(u);
+      const name = label === m.userId ? "" : `${escapeHtml(label.slice(0, 80))} \xB7 `;
+      lines.push(`\u2022 ${name}<code>${escapeHtml(m.userId)}</code>`);
+      const index = needle && !uid ? m.note.toLowerCase().indexOf(needle) : 0;
+      const start = Math.max(0, index - 24);
+      const excerpt = m.note.slice(start, start + 120);
+      lines.push(`  \u{1F4DD} ${start ? "\u2026" : ""}${escapeHtml(excerpt)}${start + excerpt.length < m.note.length ? "\u2026" : ""}`);
     }
-    lines.push("", "<i>\u70B9\u4E0B\u65B9\u6309\u94AE\u6253\u5F00\u7528\u6237\u9762\u677F</i>");
+    lines.push("", usage, "<i>\u70B9\u4E0B\u65B9\u6309\u94AE\u6253\u5F00\u7528\u6237\u9762\u677F</i>");
     await tgCall2(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -5135,11 +5445,12 @@ function createAdminCommandHandlers(deps) {
       { command: "menu", description: "\u7BA1\u7406\u83DC\u5355" },
       { command: "sysinfo", description: "\u7CFB\u7EDF\u4FE1\u606F" },
       { command: "stats", description: "\u4ECA\u65E5\u7EDF\u8BA1" },
+      { command: "pending", description: "\u67E5\u770B\u5F85\u56DE\u590D\u4F1A\u8BDD\uFF0C\u6309\u7B49\u5F85\u65F6\u957F\u6392\u5E8F" },
       { command: "rank", description: "\u4ECA\u65E5\u6D3B\u8DC3\u6392\u884C" },
       { command: "panel", description: "\u7528\u6237\u5FEB\u6377\u9762\u677F" },
       { command: "info", description: "\u7528\u6237\u8D44\u6599" },
       { command: "find", description: "\u67E5\u627E\u7528\u6237" },
-      { command: "notes", description: "\u641C\u7D22\u5907\u6CE8" },
+      { command: "notes", description: "\u5217\u51FA\u5907\u6CE8\uFF0C\u6309\u5173\u952E\u8BCD\u641C\u7D22\u6216\u7528 uid:\u6570\u5B57 \u67E5\u8BE2" },
       { command: "note", description: "\u5199/\u770B\u5907\u6CE8" },
       { command: "whoami", description: "\u67E5\u770B\u6211\u7684\u6743\u9650" },
       { command: "ban", description: "\u5C01\u7981\uFF08\u9700\u786E\u8BA4\uFF09" },
@@ -5176,6 +5487,19 @@ function createAdminCommandHandlers(deps) {
       const chatId = query.message?.chat?.id;
       const messageId = query.message?.message_id;
       const parts = data.split(":");
+      if (parts[0] === "adm" && parts[1] === "pending") {
+        if (String(chatId) !== String(env.SUPERGROUP_ID) || !messageId || !/^adm:pending:\d{1,8}$/.test(data)) {
+          await tgCall2(env, "answerCallbackQuery", {
+            callback_query_id: query.id,
+            text: ADMIN_COPY.cbUnknownCallback,
+            show_alert: true
+          });
+          return;
+        }
+        await tgCall2(env, "answerCallbackQuery", { callback_query_id: query.id });
+        await handlePendingCommand(env, threadId, { page: Number(parts[2]), edit: { chatId, messageId } });
+        return;
+      }
       if (parts[0] === "adm" && parts[1] === "sys") {
         const page = parts[2] || "overview";
         await tgCall2(env, "answerCallbackQuery", { callback_query_id: query.id, text: ADMIN_COPY.cbUpdated });
@@ -5423,6 +5747,7 @@ function createAdminCommandHandlers(deps) {
     loadTodayActivity,
     handleHelpCommand,
     handleMenuCommand,
+    handlePendingCommand,
     handleSysinfoCommand,
     handleStatsCommand,
     handleRankCommand,
@@ -5497,7 +5822,7 @@ var VERIFY_PAGE_HTML = `<!DOCTYPE html>
 <div class="card">
   <div class="icon" aria-hidden="true">\u{1F6E1}\uFE0F</div>
   <h2>\u4EBA\u673A\u9A8C\u8BC1</h2>
-  <p class="desc">\u8BF7\u5B8C\u6210\u4E0B\u65B9\u9A8C\u8BC1\u4EE5\u786E\u8BA4\u60A8\u4E0D\u662F\u673A\u5668\u4EBA\u3002<br>\u9A8C\u8BC1\u901A\u8FC7\u540E\u60A8\u7684\u6D88\u606F\u5C06\u81EA\u52A8\u9001\u8FBE\u3002</p>
+  <p class="desc">\u8BF7\u5B8C\u6210\u4E0B\u65B9\u9A8C\u8BC1\u3002<br>\u901A\u8FC7\u540E\uFF0C\u6682\u5B58\u7684\u6D88\u606F\u4F1A\u6392\u961F\u8F6C\u4EA4\u7ED9\u7BA1\u7406\u5458\u3002</p>
   <div class="turnstile-container">
     <div class="cf-turnstile" data-sitekey="{{SITE_KEY}}" data-callback="onTurnstileSuccess" data-error-callback="onTurnstileError"></div>
   </div>
@@ -5505,7 +5830,7 @@ var VERIFY_PAGE_HTML = `<!DOCTYPE html>
   <noscript>
     <p class="noscript-tip">\u5F53\u524D\u6D4F\u89C8\u5668\u5DF2\u7981\u7528 JavaScript\uFF0C\u65E0\u6CD5\u5B8C\u6210\u4EBA\u673A\u9A8C\u8BC1\u3002\u8BF7\u542F\u7528 JavaScript \u540E\u5237\u65B0\u672C\u9875\uFF0C\u6216\u6539\u7528\u7CFB\u7EDF\u6D4F\u89C8\u5668\u6253\u5F00\u94FE\u63A5\u3002</p>
   </noscript>
-  <a id="back-btn" href="tg://resolve">\u{1F4F1} \u8FD4\u56DE Telegram</a>
+  {{BACK_LINK}}
   <details id="tech-wrap" hidden>
     <summary>\u6280\u672F\u8BE6\u60C5\uFF08\u6392\u969C\u7528\uFF09</summary>
     <div id="tech-detail"></div>
@@ -5588,7 +5913,7 @@ function onTurnstileSuccess(token) {
     if (data.success) {
       var msg = '\u2705 \u9A8C\u8BC1\u6210\u529F\uFF01\u8BF7\u8FD4\u56DE Telegram \u7EE7\u7EED\u5BF9\u8BDD\u3002';
       if (data.pendingCount > 0) {
-        msg += '\uFF08' + data.pendingCount + ' \u6761\u6D88\u606F\u5C06\u4E8E\u6570\u79D2\u5185\u9001\u8FBE\uFF09';
+        msg += '\uFF08' + data.pendingCount + ' \u6761\u6D88\u606F\u5DF2\u6392\u961F\uFF0C\u8BF7\u5728 Telegram \u67E5\u770B\u6295\u9012\u7ED3\u679C\uFF09';
       }
       showStatus(msg, 'success');
       document.querySelector('.desc').textContent = '\u9A8C\u8BC1\u5B8C\u6210\uFF0C\u8BF7\u8FD4\u56DE Telegram \u67E5\u770B\u673A\u5668\u4EBA\u6D88\u606F\u3002';
@@ -5665,9 +5990,16 @@ setTimeout(function() {
 </script>
 </body>
 </html>`;
-function renderVerifyPage({ siteKey, code, userId, workerUrl, verifyExpireMinutes }) {
+function renderVerifyPage({ siteKey, code, userId, workerUrl, verifyExpireMinutes, botUsername }) {
   const expireMinutes = Number(verifyExpireMinutes) > 0 ? Math.round(Number(verifyExpireMinutes)) : 10;
-  return VERIFY_PAGE_HTML.replace(/{{SITE_KEY}}/g, escapeHtml(siteKey)).replace(/{{CODE}}/g, escapeHtml(code)).replace(/{{USER_ID}}/g, escapeHtml(userId)).replace(/{{WORKER_URL}}/g, escapeHtml(workerUrl)).replace(/{{VERIFY_EXPIRE_MINUTES}}/g, String(expireMinutes));
+  return VERIFY_PAGE_HTML.replace(/{{SITE_KEY}}/g, escapeHtml(siteKey)).replace(/{{CODE}}/g, escapeHtml(code)).replace(/{{USER_ID}}/g, escapeHtml(userId)).replace(/{{WORKER_URL}}/g, escapeHtml(workerUrl)).replace(/{{VERIFY_EXPIRE_MINUTES}}/g, String(expireMinutes)).replace("{{BACK_LINK}}", renderBackLink(botUsername));
+}
+function renderBackLink(botUsername) {
+  const username = String(botUsername ?? "").trim().replace(/^@/, "");
+  if (/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(username)) {
+    return `<a id="back-btn" href="https://t.me/${username}">\u{1F4F1} \u8FD4\u56DE\u673A\u5668\u4EBA\u5BF9\u8BDD</a>`;
+  }
+  return '<a id="back-btn" href="tg://resolve">\u{1F4F1} \u8FD4\u56DE Telegram</a>';
 }
 var VERIFY_ERROR_PAGE_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -5689,16 +6021,16 @@ var VERIFY_ERROR_PAGE_HTML = `<!DOCTYPE html>
   <h2>\u9A8C\u8BC1\u4E0D\u53EF\u7528</h2>
   <p class="desc">{{DESC}}</p>
   <div class="error">\u274C \u65E0\u6CD5\u7EE7\u7EED\u9A8C\u8BC1</div>
-  <a id="back-btn" href="tg://resolve">\u{1F4F1} \u8FD4\u56DE Telegram</a>
+  {{BACK_LINK}}
   <div class="footer">\u79C1\u804A\u7F51\u5173 \xB7 \u4EBA\u673A\u9A8C\u8BC1<br>
     <a href="${GATEWAY_REPO}" target="_blank" rel="noopener noreferrer">\u9879\u76EE\u5730\u5740 GitHub \u2197</a>
   </div>
 </div>
 </body>
 </html>`;
-function renderVerifyErrorPage({ message = "\u9A8C\u8BC1\u94FE\u63A5\u65E0\u6548\u6216\u5DF2\u5931\u6548\u3002", hint = "" } = {}) {
+function renderVerifyErrorPage({ message = "\u9A8C\u8BC1\u94FE\u63A5\u65E0\u6548\u6216\u5DF2\u5931\u6548\u3002", hint = "", botUsername } = {}) {
   const desc = [escapeHtml(message), escapeHtml(hint)].filter(Boolean).join("<br>");
-  return VERIFY_ERROR_PAGE_HTML.replace(/{{DESC}}/g, desc);
+  return VERIFY_ERROR_PAGE_HTML.replace(/{{DESC}}/g, desc).replace("{{BACK_LINK}}", renderBackLink(botUsername));
 }
 
 // worker.js
@@ -5751,7 +6083,7 @@ var CONFIG = {
   RETRY_COUNT_TTL_SECONDS: 3600
   // 话题健康重试计数有效期：超过即视为从未失败，避免历史失败永久生效
 };
-var GATEWAY_VERSION = "1.4.2";
+var GATEWAY_VERSION = "1.4.3";
 var TOPIC_TITLE_PLACEHOLDER = "User";
 var HOURLY_NOTICE_TTL_SECONDS = 3600;
 var threadHealthCache = /* @__PURE__ */ new Map();
@@ -5854,7 +6186,7 @@ var mediaGroup = createMediaGroupModule({
 });
 var deliveryRunner = createDeliveryRunner({
   deliver: deliverQueuedMessage,
-  onFailure: notifyQueuedDeliveryFailure,
+  onOutcome: notifyQueuedDeliveryOutcome,
   logger: Logger
 });
 var spamModule = createSpamModule({
@@ -6253,7 +6585,7 @@ async function resetUserVerificationAndRequireReverify(env, { userId, userKey, o
   Logger.info("verification_reset_due_to_topic_loss", {
     userId,
     oldThreadId,
-    pendingMsgId,
+    pendingMsgId: pendingMsgId?.id ?? pendingMsgId,
     reason
   });
   const accepted = await verificationModule.sendVerificationChallenge(userId, env, pendingMsgId || null);
@@ -6341,7 +6673,8 @@ var legacyApp = {
           const hint = siteKey ? VERIFY_COPY.pageErrorMissingParams.hintResend : VERIFY_COPY.pageErrorMissingParams.hintNoSiteKey;
           return new Response(renderVerifyErrorPage({
             message: VERIFY_COPY.pageErrorMissingParams.message,
-            hint
+            hint,
+            botUsername: env.BOT_USERNAME
           }), {
             headers: {
               "Content-Type": "text/html; charset=utf-8",
@@ -6371,6 +6704,7 @@ var legacyApp = {
             code,
             userId,
             workerUrl,
+            botUsername: env.BOT_USERNAME,
             // 过期提示分钟数对齐 TURNSTILE_VERIFY_TTL，避免页面文案与后端有效期漂移
             verifyExpireMinutes: CONFIG.TURNSTILE_VERIFY_TTL / 60
           }),
@@ -6449,26 +6783,26 @@ var legacyApp = {
         await bumpDailyStat(normalizedEnv, "verifies", 1).catch((error) => Logger.warn("verification_stat_failed", { error: error?.message }));
         const verifyMsgId = await env.TOPIC_MAP.get(`turnstile_msg:${code}`);
         ctx.waitUntil((async () => {
-          if (verifyMsgId) {
-            try {
-              await tgCall(normalizedEnv, "deleteMessage", {
-                chat_id: Number(userId),
-                message_id: parseInt(verifyMsgId, 10)
-              });
-            } catch (e) {
-            }
-            await env.TOPIC_MAP.delete(`turnstile_msg:${code}`);
+          try {
+            await tgCall(normalizedEnv, "sendMessage", {
+              chat_id: Number(userId),
+              text: pending.length ? VERIFY_COPY.successBodyWithPending : VERIFY_COPY.successBody,
+              parse_mode: "HTML"
+            });
+          } finally {
+            if (pending.length) await verificationModule.forwardPendingMessages(userId, pending, normalizedEnv);
           }
-          await tgCall(normalizedEnv, "sendMessage", {
-            chat_id: Number(userId),
-            text: VERIFY_COPY.successBody,
-            parse_mode: "HTML"
-          });
-        })());
-        if (pending.length) {
-          ctx.waitUntil(verificationModule.forwardPendingMessages(userId, pending, normalizedEnv).catch((error) => Logger.error("pending_turnstile_forward_failed", error, { userId })));
-          await env.TOPIC_MAP.delete(pendingKey);
+        })().catch((error) => Logger.error("turnstile_feedback_failed", error, { userId })));
+        if (verifyMsgId) {
+          ctx.waitUntil((async () => {
+            await tgCall(normalizedEnv, "deleteMessage", {
+              chat_id: Number(userId),
+              message_id: Number(verifyMsgId)
+            });
+            await env.TOPIC_MAP.delete(`turnstile_msg:${code}`);
+          })().catch((error) => Logger.warn("turnstile_card_cleanup_failed", { userId, error: error?.message })));
         }
+        if (pendingIdsStr) await env.TOPIC_MAP.delete(pendingKey);
         return verifyJsonResponse({ success: true, pendingCount: pending.length });
       } catch (e) {
         Logger.error("verify_callback_error", e);
@@ -6528,7 +6862,13 @@ var legacyApp = {
             return new Response("OK");
           }
         }
-        return updateDeliveryResult(await handlePrivateMessage(msg, normalizedEnv, ctx));
+        const outcome = await handlePrivateMessage(msg, normalizedEnv, ctx);
+        if (outcome?.status && !(msg.media_group_id && outcome.status === "queued")) {
+          const notice = notifyPrivateDelivery(normalizedEnv, msg.chat.id, msg.message_id, outcome);
+          if (ctx?.waitUntil) ctx.waitUntil(notice);
+          else await notice;
+        }
+        return updateDeliveryResult(outcome);
       } catch (e) {
         try {
           await tgCall(normalizedEnv, "sendMessage", {
@@ -6566,7 +6906,8 @@ var legacyApp = {
 async function sendHourlyNotice(env, userId, kvKey, text) {
   try {
     if (await env.TOPIC_MAP.get(kvKey)) return false;
-    await tgCall(env, "sendMessage", { chat_id: userId, text });
+    const response = await tgCall(env, "sendMessage", { chat_id: userId, text });
+    if (!response.ok) return false;
     await env.TOPIC_MAP.put(kvKey, "1", { expirationTtl: HOURLY_NOTICE_TTL_SECONDS });
     return true;
   } catch (e) {
@@ -6587,7 +6928,8 @@ async function handlePrivateMessage(msg, env, ctx) {
   }
   await saveUserProfileSnapshot(env, userId, msg.from);
   const privateCommand = removeCommandBotSuffix((msg.text || "").trim());
-  if (msg.text && msg.text.startsWith("/") && !/^\/start(\s|$)/i.test(privateCommand)) {
+  const isStart = /^\/start(\s|$)/i.test(privateCommand);
+  if (msg.text && msg.text.startsWith("/") && !isStart) {
     if (isAdminCommandText(privateCommand)) {
       await sendHourlyNotice(env, userId, noticeKey.cmdHint(userId), USER_COPY.adminCommandHint);
     } else {
@@ -6638,10 +6980,13 @@ async function handlePrivateMessage(msg, env, ctx) {
     return;
   }
   if (policyResult.action === "require_verification") {
-    const isStart = msg.text && /^\/start(\s|$)/i.test(removeCommandBotSuffix(msg.text.trim()));
-    const pendingMsgId = isStart ? null : msg.message_id;
+    const pendingMsgId = isStart ? null : pendingReference(msg);
     const accepted = await verificationModule.sendVerificationChallenge(userId, env, pendingMsgId, msg.from);
     return accepted ? void 0 : { status: "failed", code: "verification_rate_limited" };
+  }
+  if (isStart) {
+    await tgCall(env, "sendMessage", { chat_id: userId, text: VERIFY_COPY.startVerified });
+    return;
   }
   if (policyResult.autoReply) {
     try {
@@ -6652,8 +6997,6 @@ async function handlePrivateMessage(msg, env, ctx) {
     }
   }
   if (policyResult.action === "auto_reply_only") return;
-  const commandText = removeCommandBotSuffix((msg.text || "").trim());
-  if (/^\/start(\s|$)/i.test(commandText) || commandText === "/cancel") return;
   if (ctx?.waitUntil) {
     ctx.waitUntil(bumpDailyStat(env, "messages_in", 1));
   } else {
@@ -6670,7 +7013,7 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
   ]);
   if (needsVerify) {
     if (fromQueue) return { status: "retryable", code: "verification_not_visible", retryAfter: 60 };
-    const accepted = await verificationModule.sendVerificationChallenge(userId, env, msg.message_id || null, msg.from);
+    const accepted = await verificationModule.sendVerificationChallenge(userId, env, pendingReference(msg), msg.from);
     return accepted ? { status: "deferred" } : { status: "failed", code: "verification_rate_limited" };
   }
   let rec = initialRec;
@@ -6716,21 +7059,15 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
         userId,
         userKey: key,
         oldThreadId: rec.thread_id,
-        pendingMsgId: msg.message_id,
+        pendingMsgId: pendingReference(msg),
         reason: `health_check:${healthResult.status}`
       });
-      if (result2.status === "failed") {
-        await tgCall(env, "sendMessage", { chat_id: userId, text: VERIFY_COPY.pendingSendFailed });
-      }
       return result2;
     }
   }
   const destination = { direction: "user_to_admin", targetChatId: env.SUPERGROUP_ID, topicId: rec.thread_id, userId };
   if (msg.media_group_id) return mediaGroup.handleMediaGroup(msg, env, ctx, destination);
   const result = await executeMessageForward(msg, userId, rec.thread_id, env, { fromQueue });
-  if (result.code === "topic_binding_changed" && !fromQueue) {
-    await tgCall(env, "sendMessage", { chat_id: userId, text: VERIFY_COPY.pendingSendFailed });
-  }
   return fromQueue ? result : trackDeliveryResult(env, msg, destination, result);
 }
 async function checkThreadHealth(threadId, env, { userId, retryKey }) {
@@ -6784,6 +7121,15 @@ async function checkThreadHealth(threadId, env, { userId, retryKey }) {
   return { action: "ok", status: "ok" };
 }
 async function executeMessageForward(msg, userId, threadId, env, { fromQueue = false } = {}) {
+  const link = { direction: "user_to_admin", message: msg, targetChatId: env.SUPERGROUP_ID, topicId: threadId, userId };
+  const replyId = await messageDelivery.resolveReply(env, link);
+  if (replyId) {
+    const copied = await messageDelivery.copy(env, link, replyId);
+    if (copied.response && isTopicMissingOrDeleted(copied.response.description)) {
+      return handleForwardFailure(copied.response, msg, userId, threadId, env, { fromQueue });
+    }
+    return { ...copied, method: "copyMessage" };
+  }
   const res = await tgCall(env, "forwardMessage", {
     chat_id: env.SUPERGROUP_ID,
     from_chat_id: userId,
@@ -6800,14 +7146,7 @@ async function executeMessageForward(msg, userId, threadId, env, { fromQueue = f
   if (!res.ok) {
     return handleForwardFailure(res, msg, userId, threadId, env, { fromQueue });
   }
-  return messageDelivery.confirm(env, {
-    direction: "user_to_admin",
-    message: msg,
-    targetChatId: env.SUPERGROUP_ID,
-    targetMessageId: res.result?.message_id,
-    topicId: threadId,
-    userId
-  });
+  return messageDelivery.confirm(env, { ...link, targetMessageId: res.result?.message_id });
 }
 async function handleForwardRedirect(res, msg, userId, threadId, env, { fromQueue }) {
   Logger.warn("forward_redirected", { userId, expectedThreadId: threadId, actualThreadId: res.result.message_thread_id });
@@ -6831,7 +7170,7 @@ async function handleForwardRedirect(res, msg, userId, threadId, env, { fromQueu
     userId,
     userKey: `user:${userId}`,
     oldThreadId: threadId,
-    pendingMsgId: msg.message_id,
+    pendingMsgId: pendingReference(msg),
     reason: "forward_redirected_to_general"
   });
 }
@@ -6864,16 +7203,13 @@ async function handleForwardFailure(res, msg, userId, threadId, env, { fromQueue
       userId,
       userKey: `user:${userId}`,
       oldThreadId: threadId,
-      pendingMsgId: msg.message_id,
+      pendingMsgId: pendingReference(msg),
       reason: "forward_failed_topic_missing"
     });
   }
   const failure = deliveryFailure(res);
   if (failure.status !== "failed") return failure;
-  if (failure.code === "chat_not_found" || desc.includes("not enough rights")) {
-    await tgCall(env, "sendMessage", { chat_id: userId, text: USER_COPY.systemBusy });
-    return failure;
-  }
+  if (failure.code === "chat_not_found" || desc.includes("not enough rights")) return failure;
   Logger.warn("forward_fallback_to_copy", { userId, threadId, originalError: res.description });
   const copied = await messageDelivery.copy(env, {
     direction: "user_to_admin",
@@ -6964,6 +7300,10 @@ async function _handleAdminReplyInner(msg, env, ctx) {
   }
   if (text === "/rank" || text === "/activity" || text === "/heat") {
     await adminHandlers.handleRankCommand(env, threadId);
+    return;
+  }
+  if (/^\/pending(?:\s|$)/i.test(text)) {
+    await adminHandlers.handlePendingCommand(env, threadId);
     return;
   }
   if (text === "/whoami") {
@@ -7067,11 +7407,22 @@ async function _handleAdminReplyInner(msg, env, ctx) {
     await adminActions.note(env, threadId, userId, text);
     return;
   }
+  if (isAdminCommandText(text)) {
+    await tgCall(env, "sendMessage", {
+      chat_id: env.SUPERGROUP_ID,
+      message_thread_id: threadId,
+      text: ADMIN_COPY.commandUsage
+    });
+    return;
+  }
   const destination = { direction: "admin_to_user", targetChatId: userId, topicId: threadId, userId };
   if (msg.media_group_id) return mediaGroup.handleMediaGroup(msg, env, ctx, destination);
-  const result = await messageDelivery.copy(env, { ...destination, message: msg });
+  const link = { ...destination, message: msg };
+  const result = await messageDelivery.copy(env, link, await messageDelivery.resolveReply(env, link));
   const tracked = await trackDeliveryResult(env, msg, { ...destination, method: "copyMessage" }, result);
-  if (tracked.status !== "delivered") {
+  if (tracked.status === "queued") {
+    if (tracked.jobKey) await sendQueuedReplyReceipt(env, threadId, msg.message_id, tracked.jobKey);
+  } else if (tracked.status !== "delivered") {
     await notifyReplyDelivery(env, threadId, msg.message_id, tracked);
   }
   return tracked;
@@ -7086,23 +7437,30 @@ async function findPreviousDelivery(env, message) {
     createD1Storage(env.TG_BOT_DB).getMessageLink(direction, sourceChat, sourceId),
     key ? createDeliveryStore(env.TG_BOT_DB).get(key) : null
   ]);
-  if (link || job?.state === "done") return { status: "delivered" };
+  if (link) {
+    return Number(link.targetMessageId) > 0 ? { status: "delivered" } : { status: "unknown", code: "missing_target_message_id" };
+  }
+  if (job?.state === "done") return { status: "delivered" };
   if (job?.state === "ready" || job?.state === "running") return { status: "queued" };
   if (job?.state === "failed") return { status: "failed", code: job.error_code || "delivery_failed" };
   return null;
+}
+function pendingReference(msg) {
+  const replyId = sourceReplyId(msg);
+  return replyId ? { id: msg.message_id, replyId } : msg.message_id;
 }
 async function trackDeliveryResult(env, msg, destination, result) {
   if (!["retryable", "unknown", "failed"].includes(result.status)) return result;
   const sourceChatId = msg.chat.id;
   const key = ["reference", destination.direction, sourceChatId, msg.message_id].join(":");
-  const item = { id: msg.message_id, senderId: msg.from?.id };
+  const item = { id: msg.message_id, senderId: msg.from?.id, replyId: sourceReplyId(msg) ?? void 0 };
   const target = { ...destination, sourceChatId, method: result.method || destination.method || "forwardMessage" };
   const store = createDeliveryStore(env.TG_BOT_DB);
   const now = Date.now();
   if (result.status === "retryable") {
     const retryAfter = Math.max(1, Number(result.retryAfter) || 5);
     const queued = await store.enqueue(key, "reference", target, item.id, item, now + retryAfter * 1e3, now);
-    if (queued) return { status: "queued" };
+    if (queued) return { status: "queued", jobKey: key };
     const existing = await store.get(key);
     if (existing?.state === "ready" || existing?.state === "running") return { status: "queued" };
     return { status: "unknown", code: "delivery_already_processed" };
@@ -7110,7 +7468,7 @@ async function trackDeliveryResult(env, msg, destination, result) {
   await store.recordFailure(key, target, item, result.code, now);
   return result;
 }
-async function enqueueVerificationReplay(env, userId, messageId) {
+async function enqueueVerificationReplay(env, userId, messageId, replyId) {
   const key = ["reference", "user_to_admin", userId, messageId].join(":");
   const now = Date.now();
   const queued = await createDeliveryStore(env.TG_BOT_DB).enqueue(
@@ -7118,14 +7476,14 @@ async function enqueueVerificationReplay(env, userId, messageId) {
     "verification",
     { direction: "user_to_admin", userId, sourceChatId: userId, targetChatId: env.SUPERGROUP_ID },
     messageId,
-    { id: messageId },
+    { id: messageId, replyId },
     now,
     now
   );
   return queued ? key : null;
 }
 async function runVerificationReplay(env, key) {
-  return await deliveryRunner.run(env, key, { reportFailure: false }) || { status: "skipped" };
+  return await deliveryRunner.run(env, key, { reportOutcome: false }) || { status: "skipped" };
 }
 async function userDeliveryBlocked(env, userId, user) {
   const [banned, muted] = await Promise.all([
@@ -7139,6 +7497,9 @@ async function deliverQueuedMessage(env, job) {
   const store = createD1Storage(env.TG_BOT_DB);
   const user = await store.getUser(userId);
   const items = Object.values(job.items);
+  const first = items[0];
+  const message = { chat: { id: sourceChatId }, message_id: first.id };
+  if (first.replyId) message.reply_to_message = { message_id: first.replyId };
   if (job.kind === "verification") {
     if (String(targetChatId) !== String(env.SUPERGROUP_ID) || await userDeliveryBlocked(env, userId, user)) {
       return { status: "failed", code: "conversation_unavailable" };
@@ -7146,10 +7507,8 @@ async function deliverQueuedMessage(env, job) {
     if (!await getVerificationState(env, userId, user) || await env.TOPIC_MAP.get(`needs_verify:${userId}`)) {
       return { status: "retryable", code: "verification_not_visible", retryAfter: 60 };
     }
-    const messageId = items[0].id;
-    if (await store.getMessageLink(direction, sourceChatId, messageId)) return { status: "delivered", duplicate: true };
-    const message2 = { chat: { id: sourceChatId }, message_id: messageId };
-    const result = await forwardToTopic(message2, userId, `user:${userId}`, env, null, { fromQueue: true });
+    if (await store.getMessageLink(direction, sourceChatId, first.id)) return { status: "delivered", duplicate: true };
+    const result = await forwardToTopic(message, userId, `user:${userId}`, env, null, { fromQueue: true });
     if (result.status === "rejected") return { status: "failed", code: "conversation_unavailable" };
     return result;
   }
@@ -7174,36 +7533,96 @@ async function deliverQueuedMessage(env, job) {
     }
   }
   if (job.kind === "album") return mediaGroup.deliver(env, job);
-  const message = { chat: { id: sourceChatId }, message_id: items[0].id };
   if (method === "copyMessage") {
-    return messageDelivery.copy(env, { ...job.destination, message });
+    const link = { ...job.destination, message };
+    return messageDelivery.copy(env, link, await messageDelivery.resolveReply(env, link));
   }
   return executeMessageForward(message, userId, topicId, env, { fromQueue: true });
 }
+async function notifyPrivateDelivery(env, userId, messageId, result, { recovered = false } = {}) {
+  if (result.status === "delivered" || result.status === "queued") {
+    const noticeStatus = recovered && result.status === "delivered" ? "recovered" : result.status;
+    const text = {
+      delivered: USER_COPY.deliveryAccepted,
+      queued: USER_COPY.deliveryQueued,
+      recovered: USER_COPY.deliveryRecovered
+    }[noticeStatus];
+    await sendHourlyNotice(env, userId, noticeKey.delivery(userId, noticeStatus), text);
+    return;
+  }
+  if (result.status !== "failed" && result.status !== "unknown") return;
+  if (result.code === "verification_rate_limited") return;
+  try {
+    await tgCall(env, "sendMessage", {
+      chat_id: userId,
+      reply_parameters: { message_id: Number(messageId), allow_sending_without_reply: true },
+      text: result.status === "unknown" ? USER_COPY.deliveryUnknown : result.code === "chat_not_found" ? USER_COPY.systemBusy : USER_COPY.deliveryFailed
+    });
+  } catch (error) {
+    Logger.warn("private_delivery_notice_failed", { userId, error: error?.message });
+  }
+}
+function replyDeliveryText(result) {
+  if (result.status === "delivered") return ADMIN_COPY.replyDelivered;
+  if (result.status === "queued") return ADMIN_COPY.replyQueued;
+  if (result.status === "unknown") return ADMIN_COPY.replyUnconfirmed;
+  if (result.code === "rate_limited") return ADMIN_COPY.replyRateLimitExhausted;
+  return result.code === "user_unreachable" ? ADMIN_COPY.replyUserUnreachable : ADMIN_COPY.replyFailed;
+}
 async function notifyReplyDelivery(env, threadId, messageId, result) {
-  const text = {
-    user_unreachable: "\u26A0\uFE0F \u7528\u6237\u5DF2\u5C4F\u853D\u673A\u5668\u4EBA\uFF0C\u56DE\u590D\u672A\u9001\u8FBE\u3002",
-    queued: "\u23F3 Telegram \u9650\u6D41\uFF0C\u56DE\u590D\u5DF2\u6392\u961F\u7B49\u5F85\u91CD\u8BD5\u3002",
-    unknown: "\u26A0\uFE0F \u65E0\u6CD5\u786E\u8BA4\u56DE\u590D\u662F\u5426\u9001\u8FBE\u3002"
-  }[result.status === "unknown" ? "unknown" : result.code || result.status] || "\u26A0\uFE0F \u56DE\u590D\u672A\u9001\u8FBE\u3002";
-  await tgCall(env, "sendMessage", {
+  return tgCall(env, "sendMessage", {
     chat_id: env.SUPERGROUP_ID,
     message_thread_id: threadId,
     reply_parameters: { message_id: Number(messageId), allow_sending_without_reply: true },
-    text
+    text: replyDeliveryText(result)
   });
 }
-async function notifyQueuedDeliveryFailure(env, job, result) {
-  const { direction, userId, topicId } = job.destination;
-  if (direction === "admin_to_user") {
-    const first = Object.values(job.items)[0];
-    if (result.code !== "topic_binding_changed") await notifyReplyDelivery(env, topicId, first.id, result);
+async function editReplyReceipt(env, receiptMessageId, result) {
+  return tgCall(env, "editMessageText", {
+    chat_id: env.SUPERGROUP_ID,
+    message_id: receiptMessageId,
+    text: replyDeliveryText(result)
+  });
+}
+async function sendQueuedReplyReceipt(env, threadId, messageId, jobKey) {
+  try {
+    const response = await notifyReplyDelivery(env, threadId, messageId, { status: "queued" });
+    const receipt = response.result?.message_id;
+    if (!response.ok || !receipt) return;
+    const job = await createDeliveryStore(env.TG_BOT_DB).setReceiptMessage(jobKey, receipt);
+    if (job?.state === "done") await editReplyReceipt(env, receipt, { status: "delivered" });
+    if (job?.state === "failed") {
+      await editReplyReceipt(env, receipt, { status: job.delivery_status ?? "unknown", code: job.error_code });
+    }
+  } catch (error) {
+    Logger.warn("reply_receipt_failed", { error: error?.message });
+  }
+}
+async function notifyQueuedDeliveryOutcome(env, job, result) {
+  const { direction, userId, topicId, sourceChatId } = job.destination;
+  const first = Object.values(job.items)[0];
+  if (direction === "user_to_admin") {
+    if (!result.duplicate) {
+      const recovered = job.kind !== "album" || job.attempts > 1;
+      await notifyPrivateDelivery(env, Number(userId), first.id, result, { recovered });
+    }
     return;
   }
-  await tgCall(env, "sendMessage", {
-    chat_id: userId,
-    text: result.status === "unknown" ? VERIFY_COPY.pendingDeliveryUnconfirmed : VERIFY_COPY.pendingSendFailed
-  });
+  if (String(sourceChatId) !== env.SUPERGROUP_ID) return;
+  if (job.kind === "reference") {
+    let receipt = job.destination.receiptMessageId;
+    if (!receipt) {
+      const current = await createDeliveryStore(env.TG_BOT_DB).get(job.key);
+      receipt = current && JSON.parse(current.destination).receiptMessageId;
+    }
+    if (receipt) {
+      const edited = await editReplyReceipt(env, receipt, result);
+      if (edited.ok || edited.description?.toLowerCase().includes("message is not modified")) return;
+    }
+  }
+  if (result.code !== "topic_binding_changed" && (job.kind === "reference" || result.status !== "delivered")) {
+    await notifyReplyDelivery(env, topicId, first.id, result);
+  }
 }
 async function createTopic(from, env) {
   const title = buildTopicTitle(from);

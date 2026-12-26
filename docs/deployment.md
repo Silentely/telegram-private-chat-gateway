@@ -157,11 +157,19 @@ openssl rand -hex 32
 | `TURNSTILE_SECRET_KEY` | Secret | Turnstile 密钥 |
 | `VERIFICATION_PAGE_URL` | Text | Worker 根 URL，如 `https://xxx.workers.dev`（**不要**带 `/verify`） |
 
+可选配置 Text 变量 `BOT_USERNAME`，例如 `@ExampleSupportBot`。请用测试卡确认「返回机器人对话」指向本次部署的机器人。
+
 Turnstile：上述三项**同时存在**时启用；缺任一则使用本地题库。
 
 完整说明见 [配置参考](configuration.md)。
 
 ---
+
+### 升级后验证
+
+1. 首次请求会自动执行 D1 v3 迁移，为现有的 `message_links` 建立反查索引。检查 `GET /health/d1` 的 `schemaVersion` 为 `3`。
+2. 由 Owner 运行 `/synccommands` 将 `/pending` 加入群命令菜单。
+3. 用测试账号发一条私聊，在客服群用 `/pending` 定位话题。引用该消息回复，检查私聊中的引用和列表刷新结果。
 
 ## 7. 配置 Cron（强烈建议）
 
