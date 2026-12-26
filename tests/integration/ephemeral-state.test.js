@@ -122,6 +122,27 @@ describe('临时状态与永久信任集成', () => {
     expect(await env.TOPIC_MAP.get('user_challenge:123456789')).toBe(null);
   });
 
+  it('资料卡解除旧 KV 封禁并保留已关闭的话题', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true, result: true })));
+    const env = createMockEnv();
+    const storage = createD1Storage(env.TG_BOT_DB);
+    await storage.upsertUser({ userId: '42', status: 'closed', topicId: '82' });
+    await storage.updateUserState(42, { topicState: 'closed' });
+    await env.TOPIC_MAP.put('banned:42', '1');
+
+    const send = (action, id) => worker.fetch(createWebhookRequest({
+      update_id: id,
+      callback_query: { id: String(id), data: `v1:user:${action}:42`, from: { id: 123456789 } },
+    }), env, { waitUntil() {} });
+    await send('constructor', 8010);
+    expect(await env.TOPIC_MAP.get('banned:42')).toBe('1');
+    await send('ban', 8011);
+    expect(await env.TOPIC_MAP.get('banned:42')).toBeNull();
+    await expect(storage.getUser('42')).resolves.toMatchObject({
+      status: 'closed', topicState: 'closed', topicId: '82', isMuted: false,
+    });
+  });
+
   it('资料卡用户 Callback 通过 Worker 更新 D1 并写审计', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
       ok: true, result: true,

@@ -228,6 +228,7 @@ export const ADMIN_COPY = {
   /** v1:* 资料卡回调与后台菜单文案 */
   adminMenuTitle: '管理后台',
   cbInvalidOperation: '无效操作',
+  actionFailed: '⚠️ 无法确认操作完成，请检查用户状态。',
   userNotFound: '用户不存在',
   processed: '已处理',
   backendConnected: '后台连接正常',
@@ -237,7 +238,7 @@ export const ADMIN_COPY = {
     switch (action) {
       case 'trust': return before?.trustLevel === 'trusted' ? '已取消信任' : '已信任';
       case 'ban': return before?.status === 'banned' ? '已解封' : '已封禁';
-      case 'close': return before?.status === 'closed' ? '已打开对话' : '已关闭对话';
+      case 'close': return (before?.topicState ?? before?.status) === 'closed' ? '已打开对话' : '已关闭对话';
       case 'mute': return before?.isMuted ? '已取消静音' : '已静音';
       default: return '已处理';
     }

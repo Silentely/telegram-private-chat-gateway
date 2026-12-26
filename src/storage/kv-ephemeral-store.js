@@ -52,6 +52,14 @@ export function createEphemeralStore(kv) {
       await kv.put(`admin:${userId}`, isAdmin ? '1' : '0', { expirationTtl: ttl });
     },
 
+    async getUserRestriction(userId, kind) {
+      return Boolean(await kv.get(`${kind}:${userId}`));
+    },
+
+    async clearUserRestriction(userId, kind) {
+      await kv.delete(`${kind}:${userId}`);
+    },
+
     async getAdminState(userId) {
       return kv.get(`admin_state:${userId}`, { type: 'json' });
     },

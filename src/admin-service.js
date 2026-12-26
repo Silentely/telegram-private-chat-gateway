@@ -38,6 +38,7 @@ export function createAdminService({
   randomId = () => crypto.randomUUID(),
   now = Date.now,
   onRulesChanged = () => {},
+  logger,
 }) {
   const owners = new Set(ownerIds.map(String));
 
@@ -81,7 +82,7 @@ export function createAdminService({
       && parts[1] === 'user'
       && /^\d{1,20}$/.test(parts[3])
     ) {
-      permission = USER_CALLBACK_ACTIONS[parts[2]] || null;
+      permission = Object.hasOwn(USER_CALLBACK_ACTIONS, parts[2]) ? USER_CALLBACK_ACTIONS[parts[2]] : null;
       resourceId = parts[3];
     }
 
@@ -106,25 +107,59 @@ export function createAdminService({
         });
         return { status: 'missing_user' };
       }
-      const action = parts[2];
-      const changes = action === 'trust'
-        ? { trustLevel: before.trustLevel === 'trusted' ? 'normal' : 'trusted' }
-        : action === 'ban'
-          ? { status: before.status === 'banned' ? 'active' : 'banned' }
-          : action === 'close'
-            ? { status: before.status === 'closed' ? 'active' : 'closed' }
-            : { isMuted: !before.isMuted };
-      const after = await storage.updateUserState(resourceId, changes);
-      await storage.appendAudit?.({
-        id: randomId(),
-        adminId: String(adminId),
-        action: permission,
-        resourceType: 'user',
-        resourceId,
-        beforeState: before,
-        afterState: after,
-        createdAt: now(),
-      });
+      try {
+        const action = parts[2];
+        let changes;
+        let clearRestriction;
+        switch (action) {
+          case 'trust':
+            changes = { trustLevel: before.trustLevel === 'trusted' ? 'normal' : 'trusted' };
+            break;
+          case 'ban': {
+            const banned = before.status === 'banned' || await ephemeralStore?.getUserRestriction?.(resourceId, 'banned');
+            const closed = (before.topicState ?? before.status) === 'closed';
+            changes = { status: banned ? (closed ? 'closed' : 'active') : 'banned' };
+            if (banned) {
+              before = { ...before, status: 'banned' };
+              clearRestriction = 'banned';
+            }
+            break;
+          }
+          case 'close': {
+            const closed = (before.topicState ?? before.status) === 'closed';
+            changes = { status: before.status === 'banned' ? 'banned' : closed ? 'active' : 'closed' };
+            if (before.topicId) changes.topicState = closed ? 'open' : 'closed';
+            break;
+          }
+          case 'mute': {
+            const muted = before.isMuted || await ephemeralStore?.getUserRestriction?.(resourceId, 'muted');
+            if (muted) {
+              before = { ...before, isMuted: true };
+              clearRestriction = 'muted';
+            }
+            changes = { isMuted: !muted };
+            break;
+          }
+        }
+        const after = await storage.updateUserState(resourceId, changes);
+        if (clearRestriction) await ephemeralStore?.clearUserRestriction?.(resourceId, clearRestriction);
+        await storage.appendAudit?.({
+          id: randomId(),
+          adminId: String(adminId),
+          action: permission,
+          resourceId,
+          resourceType: 'user',
+          beforeState: before,
+          afterState: after,
+          createdAt: now(),
+        });
+      } catch (error) {
+        logger?.error('admin_user_action_failed', error, { userId: resourceId, action: permission });
+        await telegram.call('answerCallbackQuery', {
+          callback_query_id: query.id, text: ADMIN_COPY.actionFailed, show_alert: true,
+        });
+        return { status: 'failed' };
+      }
     }
     const responseText = resourceId
       ? ADMIN_COPY.v1ActionResult(parts[2], before)

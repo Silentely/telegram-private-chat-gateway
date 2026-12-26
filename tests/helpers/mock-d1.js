@@ -1,3 +1,5 @@
+import { DatabaseSync } from 'node:sqlite';
+
 function normalizeSql(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
 }
@@ -5,6 +7,7 @@ function normalizeSql(sql) {
 export function createMockD1() {
   const tables = new Map();
   const indexes = new Set();
+  let deliveryDb;
 
   function ensureTable(name) {
     if (!tables.has(name)) tables.set(name, []);
@@ -12,6 +15,19 @@ export function createMockD1() {
 
   function createStatement(sql, bindings = []) {
     const normalized = normalizeSql(sql);
+    if (/\bdelivery_jobs\b/i.test(normalized)) {
+      deliveryDb ??= new DatabaseSync(':memory:');
+      return {
+        bind(...values) { return createStatement(sql, values); },
+        async first() { return deliveryDb.prepare(sql).get(...bindings) ?? null; },
+        async all() { return { results: deliveryDb.prepare(sql).all(...bindings) }; },
+        async run() {
+          const result = deliveryDb.prepare(sql).run(...bindings);
+          if (normalized.startsWith('CREATE TABLE')) ensureTable('delivery_jobs');
+          return { success: true, meta: { changes: result.changes } };
+        },
+      };
+    }
 
     return {
       bind(...values) {
@@ -107,6 +123,13 @@ export function createMockD1() {
       },
 
       async all() {
+        if (/^SELECT user_id FROM users WHERE topic_id IS NOT NULL AND user_id > \?/i.test(normalized)) {
+          const [after, limit] = bindings;
+          const results = (tables.get('users') || [])
+            .filter(row => row.topic_id != null && row.user_id > after)
+            .map(row => row.user_id).sort().slice(0, limit).map(user_id => ({ user_id }));
+          return { results };
+        }
         if (/FROM users[\s\S]*ORDER BY COALESCE\(last_message_at[\s\S]*LIMIT 5/i.test(normalized)
           && !/WHERE COALESCE\(last_message_at/i.test(normalized)
           && !/WHERE username LIKE/i.test(normalized)) {
@@ -187,6 +210,10 @@ export function createMockD1() {
           return { success: true, meta: { changes: 0 } };
         }
 
+        if (/^ALTER TABLE users ADD COLUMN topic_state/i.test(normalized)) {
+          return { success: true, meta: { changes: 0 } };
+        }
+
         if (/^INSERT OR IGNORE INTO schema_migrations/i.test(normalized)) {
           ensureTable('schema_migrations');
           const [version, name, appliedAt] = bindings;
@@ -250,6 +277,14 @@ export function createMockD1() {
             completed_at: null,
             error_code: null,
           });
+          return { success: true, meta: { changes: 1 } };
+        }
+
+        if (/^UPDATE processed_updates SET status = 'failed'/i.test(normalized)) {
+          const [completedAt, errorCode, updateId] = bindings;
+          const row = (tables.get('processed_updates') || []).find(item => item.update_id === updateId);
+          if (!row) return { success: true, meta: { changes: 0 } };
+          Object.assign(row, { status: 'failed', completed_at: completedAt, error_code: errorCode });
           return { success: true, meta: { changes: 1 } };
         }
 
@@ -341,7 +376,25 @@ export function createMockD1() {
           return { success: true, meta: { changes: 1 } };
         }
 
-        if (/^UPDATE users SET topic_id = \?/i.test(normalized)) {
+        if (/^UPDATE OR IGNORE users SET topic_id/i.test(normalized)) {
+          const [topic, state, updatedAt, userId, now] = bindings;
+          const rows = tables.get('users') || [];
+          const row = rows.find(item => item.user_id === userId && item.topic_id == null
+            && item.topic_state == null && (item.topic_lock_until == null || item.topic_lock_until < now));
+          if (!row || rows.some(item => item.topic_id === topic)) return { success: true, meta: { changes: 0 } };
+          Object.assign(row, { topic_id: topic, topic_state: row.status === 'closed' ? 'closed' : state, updated_at: updatedAt });
+          return { success: true, meta: { changes: 1 } };
+        }
+
+        if (/^UPDATE users SET topic_state = \?, status = CASE/i.test(normalized)) {
+          const [state, status, updatedAt, userId, topic] = bindings;
+          const row = (tables.get('users') || []).find(item => item.user_id === userId && item.topic_id === topic);
+          if (!row) return { success: true, meta: { changes: 0 } };
+          Object.assign(row, { topic_state: state, status: row.status === 'banned' ? row.status : status, updated_at: updatedAt });
+          return { success: true, meta: { changes: 1 } };
+        }
+
+        if (/^UPDATE users SET topic_id = \?, topic_state = 'open'/i.test(normalized)) {
           const [topicId, updatedAt, userId, token] = bindings;
           const row = (tables.get('users') || []).find(item => (
             item.user_id === String(userId) && item.topic_lock_token === token
@@ -349,6 +402,7 @@ export function createMockD1() {
           if (!row) return { success: true, meta: { changes: 0 } };
           Object.assign(row, {
             topic_id: String(topicId),
+            topic_state: 'open',
             topic_lock_token: null,
             topic_lock_until: null,
             updated_at: updatedAt,
@@ -364,6 +418,8 @@ export function createMockD1() {
           if (!row) return { success: true, meta: { changes: 0 } };
           Object.assign(row, {
             topic_id: null,
+            topic_state: 'detached',
+            status: row.status === 'closed' ? 'active' : row.status,
             topic_lock_token: null,
             topic_lock_until: null,
             updated_at: updatedAt,

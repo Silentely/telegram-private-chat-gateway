@@ -41,6 +41,7 @@ export async function routeUpdate(update, {
   storage,
   handleUpdate,
   now = Date.now,
+  onPersistenceError = () => {},
 }) {
   const updateId = update?.update_id;
   if (updateId === undefined || updateId === null) {
@@ -59,7 +60,15 @@ export async function routeUpdate(update, {
   if (claim === 'duplicate') return webhookResponse('OK');
 
   try {
-    const response = await handleUpdate(update);
+    const response = await handleUpdate(update, claim === 'reclaimed');
+    if (response?.deliveryError) {
+      try {
+        await storage.failUpdate(updateId, response.deliveryError, now());
+      } catch (error) {
+        onPersistenceError(error, { updateId });
+      }
+      return webhookResponse('OK');
+    }
     if (response instanceof Response && response.status >= 500) {
       try {
         await storage.markUpdateRetryable(updateId, `http_${response.status}`);

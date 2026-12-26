@@ -1,7 +1,7 @@
 {
   "license": "MIT",
   "name": "telegram-private-chat-gateway",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "部署在 Cloudflare Workers 上的 Telegram 私聊安全接入与双向会话网关",
   "private": true,
   "type": "module",

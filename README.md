@@ -17,7 +17,7 @@ Telegram Private Chat Gateway 将机器人收到的私聊安全地接入 Telegra
 - **降低骚扰风险**：支持人机验证、关键词、链接、重复消息和动态规则策略。
 - **控制管理权限**：Owner、Operator 和 Rules Manager 使用明确的角色权限。
 - **保持消息可追踪**：D1 保存用户、Topic、消息映射、规则、管理员和审计记录。
-- **无服务器运行**：部署在 Cloudflare Workers，KV 保存短期状态，Cron 自动清理过期数据。
+- **无服务器运行**：部署在 Cloudflare Workers，KV 保存短期状态，Cron 恢复待投递消息并清理过期数据。
 
 ## 核心能力
 
@@ -32,7 +32,7 @@ Telegram Private Chat Gateway 将机器人收到的私聊安全地接入 Telegra
 | 角色权限 | 支持恢复 Owner、Operator 和 Rules Manager 权限模型 |
 | 数据与审计 | D1 保存长期状态，管理员关键操作写入审计记录 |
 | 可观测性 | 结构化 JSON 日志自动脱敏正文、凭据和验证挑战标识 |
-| 定时维护 | Cron 按保留期清理幂等记录、消息映射和管理员审计 |
+| 定时维护 | 每分钟恢复到期投递，按保留期清理幂等记录、消息映射和管理员审计 |
 
 ## 工作流程
 
@@ -90,7 +90,7 @@ pnpm run build:single
 | Secret `BOT_TOKEN` / `WEBHOOK_SECRET` | Secret；后者至少 32 字节 |
 | Text `SUPERGROUP_ID` | 必须以 `-100` 开头 |
 | Text `OWNER_IDS` | 恢复 Owner，强烈建议配置 |
-| Cron | 建议 `0 3 * * *` |
+| Cron | 建议 `* * * * *` 和 `0 3 * * *` |
 
 变量名不要有前导空格。完整说明见[配置参考](docs/configuration.md)。
 

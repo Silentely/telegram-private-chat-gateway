@@ -6,6 +6,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker from '../../worker.js';
 import { createMockEnv } from '../helpers/mock-env.js';
+import { createDeliveryStore } from '../../src/storage/delivery-store.js';
+import { ensureMigrations } from '../../src/storage/migrations.js';
 import { createD1Storage } from '../../src/storage/d1-storage.js';
 
 const SUPERGROUP_ID = '-1001234567890';
@@ -65,8 +67,8 @@ function createTelegramMock(handlers = {}) {
     if (method === 'createForumTopic') {
       return jsonResponse({ ok: true, result: { message_thread_id: 88 } });
     }
-    if (method === 'sendMediaGroup') {
-      return jsonResponse({ ok: true, result: { message_id: 3000 + calls.length } });
+    if (method === 'copyMessages') {
+      return jsonResponse({ ok: true, result: body.message_ids.map(id => ({ message_id: 3000 + id })) });
     }
     return jsonResponse({ ok: true, result: true });
   }
@@ -191,7 +193,8 @@ describe('主消息链路（worker.fetch 全链路）', () => {
         message: { message_id: 101, chat: { id: userId }, text: quiz.body.text },
       },
     };
-    await send(callback, env, telegram);
+    const { flush } = await send(callback, env, telegram);
+    await flush();
 
     const fwd = telegram.calls.find(c => c.method === 'forwardMessage');
     expect(fwd).toBeTruthy();
@@ -218,6 +221,43 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     telegram.calls.length = 0;
     await send(messageUpdate(privateMessage(userId, 102, { text: '第二条消息' }), 8102), env, telegram);
     expect(telegram.calls.some(c => c.method === 'forwardMessage' && c.body.message_id === 102)).toBe(true);
+  });
+
+  it('验证回放结果未知时不告知已送达，两个有效挑战的并发回调仅尝试一次', async () => {
+    const telegram = createTelegramMock({
+      forwardMessage: async () => { throw new Error('local mock network failure'); },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    const userId = 340;
+    await seedTopic(env, userId, 541);
+    await send(messageUpdate(privateMessage(userId, 117), 8110), env, telegram);
+    const quiz = telegram.calls.find(call => call.method === 'sendMessage' && call.body.reply_markup);
+    const button = quiz.body.reply_markup.inline_keyboard.flat().find(item => item.callback_data?.startsWith('verify:'));
+    const [, verifyId] = button.callback_data.split(':');
+    const challenge = await env.TOPIC_MAP.get(`chal:${verifyId}`);
+    await env.TOPIC_MAP.put('chal:parallel-challenge', challenge);
+    const { answerIndex } = JSON.parse(challenge);
+    const callback = {
+      from: { id: userId, first_name: '验证用户' },
+      data: `verify:${verifyId}:${answerIndex}`,
+      message: { message_id: 102, chat: { id: userId }, text: quiz.body.text },
+    };
+
+    const results = await Promise.all([verifyId, 'parallel-challenge'].map((challengeId, index) => send({
+      update_id: 8111 + index,
+      callback_query: { ...callback, id: String(index), data: `verify:${challengeId}:${answerIndex}` },
+    }, env, telegram)));
+    await Promise.all(results.map(result => result.flush()));
+    const store = createDeliveryStore(env.TG_BOT_DB);
+    await expect(store.get('reference:user_to_admin:340:117')).resolves.toMatchObject({
+      state: 'failed', error_code: 'network',
+    });
+
+    expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(1);
+    expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(0);
+    expect(telegram.calls.some(call => call.method === 'sendMessage' && call.body.text.includes('无法确认消息是否送达'))).toBe(true);
+    await expect(createD1Storage(env.TG_BOT_DB).getMessageLink('user_to_admin', userId, 117)).resolves.toBeNull();
   });
 
   it('答题错误时提示只追加一次（幂等）', async () => {
@@ -264,7 +304,48 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     expect(telegram.calls.filter(c => c.method === 'editMessageText')).toHaveLength(0);
   });
 
-  it('媒体组消息延迟合并后以 sendMediaGroup 转发到话题', async () => {
+  it('并发发现话题丢失时，未交接到验证的消息记录失败', async () => {
+    let release;
+    const concurrent = new Promise(resolve => { release = resolve; });
+    let reached = 0;
+    const telegram = createTelegramMock({
+      forwardMessage: async () => {
+        reached++;
+        if (reached === 2) release();
+        await concurrent;
+        return { ok: false, error_code: 400, description: 'Bad Request: message thread not found' };
+      },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    const userId = 642;
+    await preVerify(env, userId);
+    await seedTopic(env, userId, 1542);
+
+    const results = await Promise.all([621, 622].map((id, index) => send(
+      messageUpdate(privateMessage(userId, id), 9250 + index), env, telegram,
+    )));
+    await Promise.all(results.map(result => result.flush()));
+    const storage = createD1Storage(env.TG_BOT_DB);
+    const updates = await Promise.all([9250, 9251].map(id => storage.getProcessedUpdate(id)));
+    expect(updates.map(update => update.status).sort()).toEqual(['completed', 'failed']);
+    expect(updates.find(update => update.status === 'failed').error_code).toBe('topic_binding_changed');
+    expect(telegram.calls.filter(call => call.body?.reply_markup && call.body.chat_id === userId)).toHaveLength(1);
+  });
+
+  it('每日保留期清理在投递配置缺失时仍执行', async () => {
+    const env = createMockEnv({ BOT_TOKEN: undefined });
+    const db = env.TG_BOT_DB;
+    await ensureMigrations(db);
+    const storage = createD1Storage(db);
+    await storage.claimUpdate(9800, 'message', 1);
+    const { ctx, flush } = createTestCtx();
+    worker.scheduled({ cron: '0 3 * * *' }, env, ctx);
+    await flush();
+    expect(await storage.getProcessedUpdate(9800)).toBeNull();
+  });
+
+  it('媒体组在延迟窗口后复制原消息到话题并保存映射', async () => {
     vi.useFakeTimers();
     const telegram = createTelegramMock();
     vi.stubGlobal('fetch', telegram.fetchImpl);
@@ -282,13 +363,15 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     await vi.advanceTimersByTimeAsync(3000);
     await flush();
 
-    const mediaCall = telegram.calls.find(c => c.method === 'sendMediaGroup');
+    const mediaCall = telegram.calls.find(c => c.method === 'copyMessages');
     expect(mediaCall).toBeTruthy();
     expect(mediaCall.body).toMatchObject({
       chat_id: SUPERGROUP_ID,
       message_thread_id: 88,
     });
-    expect(mediaCall.body.media).toEqual([{ type: 'photo', media: 'photo-f1', caption: '' }]);
+    expect(mediaCall.body.message_ids).toEqual([201]);
+    await expect(createD1Storage(env.TG_BOT_DB).getMessageLink('user_to_admin', userId, 201))
+      .resolves.toMatchObject({ targetMessageId: '3201' });
   });
 
   it('媒体组新消息更新时间戳，旧 timer 不会提前发送', async () => {
@@ -313,27 +396,21 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     }), 8212), env, telegram);
 
     await vi.advanceTimersByTimeAsync(1000);
-    expect(telegram.calls.some(call => call.method === 'sendMediaGroup')).toBe(false);
+    expect(telegram.calls.some(call => call.method === 'copyMessages')).toBe(false);
 
     await vi.advanceTimersByTimeAsync(2000);
     await first.flush();
     await second.flush();
 
-    const mediaCalls = telegram.calls.filter(call => call.method === 'sendMediaGroup');
+    const mediaCalls = telegram.calls.filter(call => call.method === 'copyMessages');
     expect(mediaCalls).toHaveLength(1);
-    expect(mediaCalls[0].body.media).toEqual([
-      { type: 'photo', media: 'photo-first', caption: '' },
-      { type: 'photo', media: 'photo-second', caption: '' },
-    ]);
+    expect(mediaCalls[0].body.message_ids).toEqual([211, 212]);
   });
 
-  it('媒体组无效项和发送失败都会清理 KV 且不重复发送', async () => {
+  it('媒体组发送失败持久保留且定时任务不重发永久失败', async () => {
     vi.useFakeTimers();
     const telegram = createTelegramMock({
-      sendMediaGroup: async () => ({
-        ok: false,
-        description: 'media group rejected',
-      }),
+      copyMessages: async () => ({ ok: false, error_code: 400, description: 'media group rejected' }),
     });
     vi.stubGlobal('fetch', telegram.fetchImpl);
     const env = createMockEnv();
@@ -341,25 +418,187 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     await preVerify(env, userId);
     await seedTopic(env, userId, 90);
 
-    await send(messageUpdate(privateMessage(userId, 221, {
-      text: undefined,
-      media_group_id: 'mg-invalid',
-      photo: [{ width: 100, height: 100 }],
-    }), 8221), env, telegram);
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(await env.TOPIC_MAP.get('mg:user_to_admin:mg-invalid')).toBe(null);
-    expect(telegram.calls.some(call => call.method === 'sendMediaGroup')).toBe(false);
-
     const failed = await send(messageUpdate(privateMessage(userId, 222, {
       text: undefined,
       media_group_id: 'mg-failed',
-      photo: [{ file_id: 'photo-failed', width: 100, height: 100 }],
+      photo: [{ file_id: 'photo-failed' }],
     }), 8222), env, telegram);
     await vi.advanceTimersByTimeAsync(3000);
     await failed.flush();
+    const store = createDeliveryStore(env.TG_BOT_DB);
+    await expect(store.get('album:user_to_admin:224:mg-failed:90')).resolves.toMatchObject({
+      state: 'failed', error_code: 'invalid_request',
+    });
+    const { ctx, flush } = createTestCtx();
+    worker.scheduled({ cron: '* * * * *' }, env, ctx);
+    await flush();
+    expect(telegram.calls.filter(call => call.method === 'copyMessages')).toHaveLength(1);
+  });
 
-    expect(await env.TOPIC_MAP.get('mg:user_to_admin:mg-failed')).toBe(null);
-    expect(telegram.calls.filter(call => call.method === 'sendMediaGroup')).toHaveLength(1);
+  it('Telegram 限流时确认入队，Cron 到期只重试投递环节', async () => {
+    vi.useFakeTimers();
+    let rateLimited = true;
+    const telegram = createTelegramMock({
+      forwardMessage: async body => rateLimited
+        ? { ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 30 } }
+        : { ok: true, result: { message_id: 7221, message_thread_id: body.message_thread_id } },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    const userId = 284;
+    await preVerify(env, userId);
+    await seedTopic(env, userId, 328);
+    const { response, flush } = await send(messageUpdate(privateMessage(userId, 621), 9121), env, telegram);
+    await flush();
+    expect(response.status).toBe(200);
+    const store = createDeliveryStore(env.TG_BOT_DB);
+    const key = 'reference:user_to_admin:284:621';
+    await expect(store.get(key)).resolves.toMatchObject({ state: 'ready' });
+
+    const scheduled = async () => {
+      const task = createTestCtx();
+      worker.scheduled({ cron: '* * * * *' }, env, task.ctx);
+      await task.flush();
+    };
+    await scheduled();
+    expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(1);
+    rateLimited = false;
+    await vi.advanceTimersByTimeAsync(30000);
+    await scheduled();
+    expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(2);
+    await expect(store.get(key)).resolves.toMatchObject({ state: 'done' });
+    await expect(createD1Storage(env.TG_BOT_DB).getMessageLink('user_to_admin', userId, 621))
+      .resolves.toMatchObject({ targetMessageId: '7221' });
+  });
+
+  it('管理员补发实时核对角色，权限查询限流后仍会核对撤权', async () => {
+    vi.useFakeTimers();
+    let membership = 'administrator';
+    const retryAfter = { ok: false, error_code: 429, parameters: { retry_after: 30 } };
+    const telegram = createTelegramMock({
+      copyMessage: async () => retryAfter,
+      getChatMember: async () => membership === 'unavailable'
+        ? retryAfter : { ok: true, result: { status: membership } },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await seedTopic(env, 390, 944);
+    const { flush } = await send(messageUpdate({
+      chat: { id: Number(SUPERGROUP_ID), type: 'supergroup' },
+      from: { id: 89439 }, message_thread_id: 944, message_id: 516, text: '客服回复',
+    }, 9701), env, telegram);
+    await flush();
+
+    const scheduled = async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+      const task = createTestCtx();
+      worker.scheduled({ cron: '* * * * *' }, env, task.ctx);
+      await task.flush();
+    };
+    const store = createDeliveryStore(env.TG_BOT_DB);
+    const key = `reference:admin_to_user:${SUPERGROUP_ID}:516`;
+    membership = 'unavailable';
+    await scheduled();
+    await expect(store.get(key)).resolves.toMatchObject({ state: 'ready', error_code: 'admin_check_unavailable' });
+    membership = 'member';
+    await scheduled();
+    await expect(store.get(key)).resolves.toMatchObject({ state: 'failed', error_code: 'sender_unauthorized' });
+    expect(telegram.calls.filter(call => call.method === 'getChatMember')).toHaveLength(3);
+    expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(1);
+  });
+
+  it('相册排队后撤销验证时停止投递', async () => {
+    vi.useFakeTimers();
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    const userId = 302;
+    await preVerify(env, userId);
+    await seedTopic(env, userId, 1302);
+    const { flush } = await send(messageUpdate(privateMessage(userId, 710, {
+      text: undefined, media_group_id: 'reset-album', photo: [{ file_id: 'demo' }],
+    }), 9710), env, telegram);
+    await env.TOPIC_MAP.delete(`verified:${userId}`);
+    await vi.advanceTimersByTimeAsync(3000);
+    await flush();
+    expect(telegram.calls.filter(call => call.method === 'copyMessages')).toHaveLength(0);
+    await expect(createDeliveryStore(env.TG_BOT_DB).get('album:user_to_admin:302:reset-album:1302'))
+      .resolves.toMatchObject({ state: 'failed', error_code: 'conversation_unavailable' });
+  });
+
+  it('动态管理员撤权后不能通过编辑已经转发的相册通知用户', async () => {
+    vi.useFakeTimers();
+    let role = 'administrator';
+    const telegram = createTelegramMock({ getChatMember: async () => ({ ok: true, result: { status: role } }) });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await seedTopic(env, 491, 763);
+    const message = {
+      chat: { id: Number(SUPERGROUP_ID), type: 'supergroup' }, from: { id: 67831 },
+      message_thread_id: 763, message_id: 909, media_group_id: 'staff-album',
+    };
+    const { flush } = await send(messageUpdate(message, 9730), env, telegram);
+    await vi.advanceTimersByTimeAsync(3000);
+    await flush();
+    expect(telegram.calls.filter(call => call.method === 'copyMessages')).toHaveLength(1);
+    role = 'member';
+    await send({ update_id: 9731, edited_message: { ...message, caption: '编辑' } }, env, telegram);
+    expect(telegram.calls.filter(call => call.method === 'getChatMember')).toHaveLength(3);
+    expect(telegram.calls.some(call => call.method === 'sendMessage' && call.body.chat_id === 491)).toBe(false);
+  });
+
+  it('过期 Update 被重新认领时复用已确认的投递映射', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await ensureMigrations(env.TG_BOT_DB);
+    const storage = createD1Storage(env.TG_BOT_DB);
+    await storage.claimUpdate(9741, 'message', 1);
+    await storage.saveMessageLink({
+      direction: 'user_to_admin', sourceChatId: 491, sourceMessageId: 910,
+      targetChatId: SUPERGROUP_ID, targetMessageId: 721, userId: 491, topicId: 763,
+    });
+    const { response, flush } = await send(messageUpdate(privateMessage(491, 910), 9741), env, telegram);
+    await flush();
+    expect(response.status).toBe(200);
+    expect(telegram.calls).toEqual([]);
+    await expect(storage.getProcessedUpdate(9741)).resolves.toMatchObject({ status: 'completed' });
+  });
+
+  it('回复失败会引用原客服消息并记录 Update 的失败类别', async () => {
+    const telegram = createTelegramMock({
+      copyMessage: async () => ({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }),
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    await seedTopic(env, 339, 943);
+    await send(messageUpdate({
+      chat: { id: Number(SUPERGROUP_ID), type: 'supergroup' },
+      from: { id: ADMIN_ID }, message_thread_id: 943, message_id: 515, text: '客服回复',
+    }, 9700), env, telegram);
+    expect(telegram.calls.find(call => call.method === 'sendMessage')?.body).toMatchObject({
+      message_thread_id: 943, reply_parameters: { message_id: 515 },
+      text: expect.stringContaining('用户已屏蔽机器人'),
+    });
+    await expect(createD1Storage(env.TG_BOT_DB).getProcessedUpdate(9700))
+      .resolves.toMatchObject({ status: 'failed', error_code: 'user_unreachable' });
+  });
+
+  it('管理员能回复只在 D1 绑定的话题，旧 KV 反查不能恢复已解绑话题', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    const db = createD1Storage(env.TG_BOT_DB);
+    await ensureMigrations(env.TG_BOT_DB);
+    await db.ensureUser({ userId: '900' });
+    await db.updateUserState(900, { topicId: 972 });
+    const reply = { chat: { id: Number(SUPERGROUP_ID), type: 'supergroup' }, from: { id: ADMIN_ID }, message_thread_id: 972, message_id: 901, text: '回复' };
+    await send(messageUpdate(reply, 9191), env, telegram);
+    expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(1);
+    await db.clearTopic(900, 972);
+    await seedTopic(env, 900, 972);
+    await send(messageUpdate({ ...reply, message_id: 902 }, 9192), env, telegram);
+    expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(1);
   });
 
   it('管理员在话题内回复 → copyMessage 直达用户并落 admin_to_user 映射', async () => {
@@ -732,7 +971,7 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     expect(await env.TOPIC_MAP.get(`retry:${userId}`)).toBe(null);
   });
 
-  it('forum_topic_closed 走降级扫描并批量更新匹配用户', async () => {
+  it('forum_topic_closed 迁移旧绑定并写入 D1 关闭状态', async () => {
     const telegram = createTelegramMock();
     vi.stubGlobal('fetch', telegram.fetchImpl);
     const env = createMockEnv();
@@ -857,6 +1096,8 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     const { response, flush } = await send(messageUpdate(privateMessage(userId, 802, { text: 'hi' }), 9802), env, telegram);
     await flush();
     expect(response.status).toBe(200);
+    await expect(createD1Storage(env.TG_BOT_DB).getProcessedUpdate(9802))
+      .resolves.toMatchObject({ status: 'failed', error_code: 'message_missing' });
     // 双失败路径必须向超级群发出「转发完全失败」告警（a0822bd 曾误删 notifyAdmin 导致 ReferenceError）
     const alert = telegram.calls.find(c => c.method === 'sendMessage'
       && String(c.body.chat_id) === String(env.SUPERGROUP_ID)

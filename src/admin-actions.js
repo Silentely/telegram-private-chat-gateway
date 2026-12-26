@@ -9,6 +9,7 @@ import {
   readKvBlockedWords,
   invalidateBlockedWordsCache,
 } from './blocked-words.js';
+import { createTopicBinding } from './topic-binding.js';
 import { ADMIN_COPY, USER_COPY } from './user-copy.js';
 import {
   parseSpamKeywords,
@@ -128,11 +129,7 @@ export function createAdminActions(deps) {
   }
 
   async function unmute(env, threadId, userId) {
-    await env.TOPIC_MAP.delete(`muted:${userId}`);
-    await env.TOPIC_MAP.delete(noticeKey.mute(userId));
-    if (env.TG_BOT_DB) {
-      try { await createD1Storage(env.TG_BOT_DB).updateUserState(userId, { isMuted: false }); } catch { /* ignore */ }
-    }
+    if (!await clearRestriction(env, threadId, userId, 'muted', noticeKey.mute(userId))) return;
     await tgCall(env, 'sendMessage', {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -309,63 +306,27 @@ export function createAdminActions(deps) {
     });
   }
 
-  async function close(env, threadId, userId) {
-    const key = `user:${userId}`;
-    let rec = await safeGetJSON(env, key, null);
-    if (!rec) {
-      rec = { thread_id: threadId, closed: true };
-    } else {
-      rec.closed = true;
-      if (!rec.thread_id) rec.thread_id = threadId;
-    }
-    await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-    if (env.TG_BOT_DB) {
-      try {
-        await createD1Storage(env.TG_BOT_DB).updateUserState(userId, { status: 'closed' });
-      } catch (e) {
-        logger.warn('close_d1_update_failed', { userId, error: e?.message });
-      }
-    }
-    await tgCall(env, 'closeForumTopic', {
+  const topicBinding = createTopicBinding({ safeGetJSON, logger });
+
+  async function changeTopicStatus(env, threadId, userId, closed) {
+    const record = await topicBinding.read(env, userId);
+    if (record?.thread_id !== Number(threadId)) return;
+    const result = await tgCall(env, closed ? 'closeForumTopic' : 'reopenForumTopic', {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
     });
+    if (!result.ok) return;
+    if (!await topicBinding.setClosed(env, userId, threadId, closed)) return;
     await tgCall(env, 'sendMessage', {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
-      text: ADMIN_COPY.conversationClosedInGroup,
+      text: closed ? ADMIN_COPY.conversationClosedInGroup : ADMIN_COPY.conversationOpenedInGroup,
       parse_mode: 'HTML',
     });
   }
 
-  async function open(env, threadId, userId) {
-    const key = `user:${userId}`;
-    let rec = await safeGetJSON(env, key, null);
-    if (!rec) {
-      rec = { thread_id: threadId, closed: false };
-    } else {
-      rec.closed = false;
-      if (!rec.thread_id) rec.thread_id = threadId;
-    }
-    await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-    if (env.TG_BOT_DB) {
-      try {
-        await createD1Storage(env.TG_BOT_DB).updateUserState(userId, { status: 'active' });
-      } catch (e) {
-        logger.warn('open_d1_update_failed', { userId, error: e?.message });
-      }
-    }
-    await tgCall(env, 'reopenForumTopic', {
-      chat_id: env.SUPERGROUP_ID,
-      message_thread_id: threadId,
-    });
-    await tgCall(env, 'sendMessage', {
-      chat_id: env.SUPERGROUP_ID,
-      message_thread_id: threadId,
-      text: ADMIN_COPY.conversationOpenedInGroup,
-      parse_mode: 'HTML',
-    });
-  }
+  const close = (env, threadId, userId) => changeTopicStatus(env, threadId, userId, true);
+  const open = (env, threadId, userId) => changeTopicStatus(env, threadId, userId, false);
 
   async function reset(env, threadId, userId) {
     await setPersistentTrust(env, userId, 'normal');
@@ -425,16 +386,32 @@ export function createAdminActions(deps) {
     }
   }
 
-  async function unban(env, threadId, userId) {
-    await env.TOPIC_MAP.delete(`banned:${userId}`);
-    await env.TOPIC_MAP.delete(noticeKey.ban(userId));
-    if (env.TG_BOT_DB) {
-      try {
-        await createD1Storage(env.TG_BOT_DB).updateUserState(userId, { status: 'active' });
-      } catch (e) {
-        logger.warn('unban_d1_update_failed', { userId, error: e?.message });
+  async function clearRestriction(env, threadId, userId, kind, notice) {
+    try {
+      if (env.TG_BOT_DB) {
+        const storage = createD1Storage(env.TG_BOT_DB);
+        if (kind === 'banned') {
+          const user = await storage.getUser(userId);
+          const status = user?.topicState === 'closed' || user?.status === 'closed' ? 'closed' : 'active';
+          await storage.updateUserState(userId, { status });
+        } else {
+          await storage.updateUserState(userId, { isMuted: false });
+        }
       }
+      await env.TOPIC_MAP.delete(`${kind}:${userId}`);
+      await env.TOPIC_MAP.delete(notice);
+      return true;
+    } catch (error) {
+      logger.error('admin_restriction_clear_failed', error, { userId, kind });
+      await tgCall(env, 'sendMessage', {
+        chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: ADMIN_COPY.actionFailed,
+      });
+      return false;
     }
+  }
+
+  async function unban(env, threadId, userId) {
+    if (!await clearRestriction(env, threadId, userId, 'banned', noticeKey.ban(userId))) return;
     await tgCall(env, 'sendMessage', {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -585,91 +562,43 @@ export function createAdminActions(deps) {
     let scannedCount = 0;
 
     try {
-      // 逐页扫描，避免一次性拉取全部 keys 导致超时/内存膨胀
-      let cursor = undefined;
-      do {
-        const result = await env.TOPIC_MAP.list({ prefix: "user:", cursor });
-        const names = (result.keys || []).map(k => k.name);
-        scannedCount += names.length;
-
-        // 批量并发处理（限制并发数）
-        for (let i = 0; i < names.length; i += config.CLEANUP_BATCH_SIZE) {
-          const batch = names.slice(i, i + config.CLEANUP_BATCH_SIZE);
-
-          const results = await Promise.allSettled(
-            batch.map(async (name) => {
-              const rec = await safeGetJSON(env, name, null);
-              if (!rec || !rec.thread_id) return null;
-
-              const userId = name.slice(5);
-              const topicThreadId = rec.thread_id;
-
-              // 检测话题是否存在：尝试向话题发送测试消息
-              const probe = await probeForumThread(env, topicThreadId, {
-                userId,
-                reason: "cleanup_check",
-                doubleCheckOnMissingThreadId: false
-              });
-
-              // cleanup 要求更保守：仅在明确缺失/重定向时清理，避免误删有效记录
-              if (probe.status === "redirected" || probe.status === "missing") {
-                await env.TOPIC_MAP.delete(name);
-                await setPersistentTrust(env, userId, 'normal');
-                await env.TOPIC_MAP.delete(`thread:${topicThreadId}`);
-
-                return {
-                  userId,
-                  threadId: topicThreadId,
-                  title: rec.title || "未知"
-                };
-              } else if (probe.status === "probe_invalid") {
-                logger.warn('cleanup_probe_invalid_message', {
-                  userId,
-                  threadId: topicThreadId,
-                  errorDescription: probe.description
-                });
-              } else if (probe.status === "unknown_error") {
-                logger.warn('cleanup_probe_failed_unknown', {
-                  userId,
-                  threadId: topicThreadId,
-                  errorDescription: probe.description
-                });
-              } else if (probe.status === "missing_thread_id") {
-                logger.warn('cleanup_probe_missing_thread_id', { userId, threadId: topicThreadId });
-              }
-
-              return null;
-            })
-          );
-
-          // 处理结果
-          results.forEach(result => {
-            if (result.status === 'fulfilled' && result.value) {
-              cleanedCount++;
-              cleanedUsers.push(result.value);
-              logger.info('cleanup_user', {
-                userId: result.value.userId,
-                threadId: result.value.threadId
-              });
-            } else if (result.status === 'rejected') {
-              errorCount++;
-              logger.error('cleanup_batch_error', result.reason);
-            }
+      const storage = createD1Storage(env.TG_BOT_DB);
+      for await (const batch of topicBinding.listForCleanup(env, config.CLEANUP_BATCH_SIZE)) {
+        if (scannedCount) await new Promise(resolve => setTimeout(resolve, 600));
+        scannedCount += batch.length;
+        const results = await Promise.allSettled(batch.map(async userId => {
+          const rec = await topicBinding.read(env, userId);
+          if (!rec) return null;
+          const threadId = rec.thread_id;
+          const probe = await probeForumThread(env, threadId, {
+            userId,
+            reason: 'cleanup_check',
+            doubleCheckOnMissingThreadId: false,
           });
+          if (!['redirected', 'missing'].includes(probe.status)) {
+            if (probe.status !== 'ok') {
+              logger.warn('cleanup_probe_not_confirmed', { userId, threadId, status: probe.status });
+            }
+            return null;
+          }
+          if (!await storage.clearTopic(userId, threadId)) return null;
+          await setPersistentTrust(env, userId, 'normal');
+          await env.TOPIC_MAP.delete(`user:${userId}`);
+          await env.TOPIC_MAP.delete(`thread:${threadId}`);
+          return { userId, threadId, title: rec.title || '未知' };
+        }));
 
-          // 防止速率限制
-          if (i + config.CLEANUP_BATCH_SIZE < names.length) {
-            await new Promise(r => setTimeout(r, 600));
+        for (const result of results) {
+          if (result.status === 'fulfilled' && result.value) {
+            cleanedCount++;
+            cleanedUsers.push(result.value);
+            logger.info('cleanup_user', { userId: result.value.userId, threadId: result.value.threadId });
+          } else if (result.status === 'rejected') {
+            errorCount++;
+            logger.error('cleanup_batch_error', result.reason);
           }
         }
-
-        cursor = result.list_complete ? undefined : result.cursor;
-
-        // 在分页之间让出时间片，降低单次执行压力
-        if (cursor) {
-          await new Promise(r => setTimeout(r, 200));
-        }
-      } while (cursor);
+      }
 
       // 生成并发送清理报告（文案与转义统一收敛到 ADMIN_COPY.cleanupReport）
       const reportText = ADMIN_COPY.cleanupReport({

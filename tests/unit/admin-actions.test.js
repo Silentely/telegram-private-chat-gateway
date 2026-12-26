@@ -127,6 +127,25 @@ describe('admin-actions 管理动作', () => {
     expect(await db.getUser('42')).toMatchObject({ isMuted: false });
   });
 
+  it('D1 无法解除限制时保留旧 KV 标记并提示客服', async () => {
+    const { actions, env, calls } = createActions({
+      createD1Storage: () => ({
+        getUser: async () => ({ status: 'banned' }),
+        updateUserState: async () => { throw new Error('simulated D1 outage'); },
+      }),
+    });
+    await env.TOPIC_MAP.put('banned:42', '1');
+    await env.TOPIC_MAP.put('muted:42', '1');
+    await actions.unban(env, 88, 42);
+    await actions.unmute(env, 88, 42);
+    expect(await env.TOPIC_MAP.get('banned:42')).toBe('1');
+    expect(await env.TOPIC_MAP.get('muted:42')).toBe('1');
+    expect(calls.map(call => call.body)).toEqual(Array(2).fill(expect.objectContaining({
+      message_thread_id: 88,
+      text: expect.stringContaining('无法确认操作完成'),
+    })));
+  });
+
   it('close/open 更新 KV 记录并调用论坛开关', async () => {
     const { actions, calls, env } = createActions();
     await env.TOPIC_MAP.put('user:42', JSON.stringify({ thread_id: 88, title: '测试' }));

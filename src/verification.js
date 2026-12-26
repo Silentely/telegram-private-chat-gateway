@@ -12,9 +12,6 @@ const VERIFY_RATE_WINDOW_SECONDS = 300;
 // Turnstile siteverify 调用超时（毫秒）：避免网络悬挂拖住回调等待
 const TURNSTILE_VERIFY_TIMEOUT_MS = 10000;
 
-// 待转发消息去重标记保留期（秒）：防止同一 pendingId 在窗口内被重复转发
-const FORWARDED_MARK_TTL_SECONDS = 3600;
-
 // --- 本地题库 (15条) ---
 export const LOCAL_QUESTIONS = [
   {"question": "冰融化后会变成什么？", "correct_answer": "水", "incorrect_answers": ["石头", "木头", "火"]},
@@ -66,8 +63,8 @@ export function createVerificationModule(deps) {
     ephemeralStore,
     checkRateLimit,
     bumpDailyStat,
-    resolveUserFromForTopic,
-    forwardToTopic,
+    enqueueVerificationReplay,
+    runVerificationReplay,
     saveUserProfileSnapshot,
     shuffleArray,
     secureRandomInt,
@@ -115,7 +112,7 @@ export function createVerificationModule(deps) {
     // 追踪已写入的 KV 键，用于异常时回滚
     const writtenKeys = [];
     try {
-      await _sendVerificationChallengeInner(userId, env, pendingMsgId, writtenKeys);
+      return await _sendVerificationChallengeInner(userId, env, pendingMsgId, writtenKeys);
     } catch (e) {
       logger.error('verification_challenge_failed', e, { userId });
       // 回滚已写入的部分状态，避免用户卡在无效验证状态
@@ -157,7 +154,7 @@ export function createVerificationModule(deps) {
           }
         }
         logger.debug('verification_duplicate_skipped', { userId, verifyId: existingChallenge, hasPending: !!pendingMsgId });
-        return;
+        return true;
       }
     }
 
@@ -168,7 +165,7 @@ export function createVerificationModule(deps) {
         chat_id: userId,
         text: VERIFY_COPY.verifyRateLimited(VERIFY_RATE_WINDOW_SECONDS / 60)
       });
-      return;
+      return false;
     }
 
     // PR #12: 检查是否配置了 Turnstile
@@ -179,6 +176,7 @@ export function createVerificationModule(deps) {
     } else {
       await sendLocalQuizChallenge(userId, env, pendingMsgId, writtenKeys);
     }
+    return true;
   }
 
   /**
@@ -345,6 +343,19 @@ export function createVerificationModule(deps) {
       }
 
       if (selectedIndex === state.answerIndex) {
+        const pendingIds = state.pending_ids ?? (state.pending ? [state.pending] : []);
+        // 30天有效期
+        await ephemeralStore(env).setVerification(userId, {
+          ttl: config.VERIFIED_EXPIRE_SECONDS,
+          verifiedAt: Date.now(),
+        });
+        await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+        const pending = await preparePendingMessages(userId, pendingIds, env);
+
+        // 清理所有相关挑战
+        await env.TOPIC_MAP.delete(`chal:${verifyId}`);
+        await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+
         await tgCall(env, "answerCallbackQuery", {
           callback_query_id: query.id,
           text: VERIFY_COPY.successToast
@@ -353,23 +364,10 @@ export function createVerificationModule(deps) {
         logger.info('verification_passed', {
           userId,
           verifyId,
-          // 只记索引不记选项文本：避免正确答案落入日志，收紧日志脱敏边界
-          selectedIndex,
         });
-        await bumpDailyStat(env, 'verifies', 1);
+        await bumpDailyStat(env, 'verifies', 1).catch(error => logger.warn('verification_stat_failed', { error: error?.message }));
 
-        // 30天有效期
-        await ephemeralStore(env).setVerification(userId, {
-          ttl: config.VERIFIED_EXPIRE_SECONDS,
-          verifiedAt: Date.now(),
-        });
-        await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
-
-        // 清理所有相关挑战
-        await env.TOPIC_MAP.delete(`chal:${verifyId}`);
-        await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
-
-        const hasPending = (Array.isArray(state.pending_ids) && state.pending_ids.length > 0) || !!state.pending;
+        const hasPending = pending.length > 0;
         await tgCall(env, "editMessageText", {
           chat_id: userId,
           message_id: query.message.message_id,
@@ -380,14 +378,14 @@ export function createVerificationModule(deps) {
         });
 
         if (hasPending) {
-          await forwardPendingMessages(state, userId, query, env, ctx);
+          const replay = forwardPendingMessages(userId, pending, env);
+          if (ctx?.waitUntil) ctx.waitUntil(replay.catch(error => logger.error('verification_replay_failed', error, { userId })));
+          else await replay;
         }
       } else {
         logger.info('verification_failed', {
           userId,
           verifyId,
-          selectedIndex,
-          correctIndex: state.answerIndex
         });
 
         await tgCall(env, "answerCallbackQuery", {
@@ -415,7 +413,6 @@ export function createVerificationModule(deps) {
     } catch (e) {
       logger.error('callback_query_error', e, {
         userId: query.from?.id,
-        callbackData: query.data
       });
       await tgCall(env, "answerCallbackQuery", {
         callback_query_id: query.id,
@@ -425,91 +422,47 @@ export function createVerificationModule(deps) {
     }
   }
 
-  /**
-   * 并行转发待处理消息 — 去重 + 并发限制 3 + 通知用户
-   * 供验证通过后的本地题库回放与 Turnstile 回调共用，避免两套转发逻辑漂移。
-   * @param {number|string} userId - 用户 ID
-   * @param {Array<number|string>} pendingIds - 待转发消息 ID 列表
-   * @param {object} env - 环境变量
-   * @param {object} ctx - Worker context
-   * @param {object} [opts]
-   * @param {object|null} [opts.from] - 优先使用的用户资料（缺失时自动回退快照/D1/getChat）
-   * @returns {Promise<{forwardedCount: number, skippedCount: number}>}
-   */
-  async function forwardPendingMessageIds(userId, pendingIds, env, ctx, { from = null } = {}) {
-    // 限制一次性转发量，避免用户恶意堆积导致执行超时（保留最新 N 条）
-    const limited = (Array.isArray(pendingIds) ? pendingIds : [])
-      .filter(Boolean)
-      .slice(-config.PENDING_MAX_MESSAGES);
+  async function preparePendingMessages(userId, pendingIds, env) {
+    const limited = [...new Set((Array.isArray(pendingIds) ? pendingIds : [])
+      .map(Number).filter(id => Number.isSafeInteger(id) && id > 0))]
+      .slice(-config.PENDING_MAX_MESSAGES)
+      .sort((left, right) => left - right);
+    const prepared = [];
+    for (const pendingId of limited) {
+      if (await env.TOPIC_MAP.get(`forwarded:${userId}:${pendingId}`)) continue;
+      const key = await enqueueVerificationReplay(env, userId, pendingId);
+      if (key) prepared.push(key);
+    }
+    return prepared;
+  }
 
-    // 并行转发待处理消息（并发限制为 3，平衡速度与 API 限流）
-    const CONCURRENT_FORWARDS = 3;
+  async function forwardPendingMessages(userId, pending, env) {
     let forwardedCount = 0;
-    let skippedCount = 0;
-    for (let i = 0; i < limited.length; i += CONCURRENT_FORWARDS) {
-      const batch = limited.slice(i, i + CONCURRENT_FORWARDS);
-      const results = await Promise.allSettled(batch.map(async (pendingId) => {
-        const forwardedKey = `forwarded:${userId}:${pendingId}`;
-        const alreadyForwarded = await env.TOPIC_MAP.get(forwardedKey);
-        if (alreadyForwarded) {
-          logger.info('message_forward_duplicate_skipped', { userId, messageId: pendingId });
-          return { forwarded: false, reason: 'already_forwarded' };
-        }
-        // 补全 from：验证回调没有 Telegram 用户资料，勿用仅含 id 的 from 建话题（会变成 "User"）
-        const topicFrom = await resolveUserFromForTopic(env, userId, from);
-        const fakeMsg = {
-          message_id: pendingId,
-          chat: { id: Number(userId), type: "private" },
-          from: topicFrom,
-        };
-        await forwardToTopic(fakeMsg, userId, `user:${userId}`, env, ctx);
-        await env.TOPIC_MAP.put(forwardedKey, "1", { expirationTtl: FORWARDED_MARK_TTL_SECONDS });
-        return { forwarded: true };
-      }));
-      for (const r of results) {
-        if (r.status === 'fulfilled' && r.value?.forwarded) {
-          forwardedCount++;
-        } else if (r.status === 'fulfilled') {
-          skippedCount++;
-        } else if (r.status === 'rejected') {
-          logger.warn('pending_forward_item_failed', { userId, error: r.reason?.message });
-        }
+    let failedCount = 0;
+    let unknownCount = 0;
+    for (const key of pending) {
+      try {
+        const result = await runVerificationReplay(env, key);
+        if (result.status === 'delivered' && !result.duplicate) forwardedCount++;
+        if (result.status === 'failed') failedCount++;
+        if (result.status === 'unknown') unknownCount++;
+      } catch (error) {
+        logger.error('pending_message_forward_failed', error, { userId });
+        unknownCount++;
       }
     }
-
-    if (forwardedCount > 0) {
-      await tgCall(env, "sendMessage", {
+    if (forwardedCount) {
+      await tgCall(env, 'sendMessage', {
         chat_id: Number(userId),
         text: USER_COPY.pendingDelivered(forwardedCount),
         parse_mode: 'HTML',
       });
     }
-    return { forwardedCount, skippedCount };
-  }
-
-  /**
-   * 验证通过后转发待处理消息（本地题库路径）
-   * @param {object} state - 验证挑战状态（含 pending_ids）
-   * @param {number} userId - 用户 ID
-   * @param {object} query - Telegram callback query 对象
-   * @param {object} env - 环境变量
-   * @param {object} ctx - Worker context
-   */
-  async function forwardPendingMessages(state, userId, query, env, ctx) {
-    try {
-      let pendingIds = [];
-      if (Array.isArray(state.pending_ids)) {
-        pendingIds = state.pending_ids.slice();
-      } else if (state.pending) {
-        pendingIds = [state.pending];
-      }
-      await forwardPendingMessageIds(userId, pendingIds, env, ctx, { from: query?.from });
-    } catch (e) {
-      logger.error('pending_message_forward_failed', e, { userId });
-      await tgCall(env, "sendMessage", {
-        chat_id: userId,
-        text: VERIFY_COPY.pendingSendFailed,
-      });
+    if (failedCount) {
+      await tgCall(env, 'sendMessage', { chat_id: Number(userId), text: VERIFY_COPY.pendingSendFailed });
+    }
+    if (unknownCount) {
+      await tgCall(env, 'sendMessage', { chat_id: Number(userId), text: VERIFY_COPY.pendingDeliveryUnconfirmed });
     }
   }
 
@@ -517,6 +470,7 @@ export function createVerificationModule(deps) {
     verifyTurnstileToken,
     sendVerificationChallenge,
     handleCallbackQuery,
-    forwardPendingMessageIds,
+    preparePendingMessages,
+    forwardPendingMessages,
   };
 }

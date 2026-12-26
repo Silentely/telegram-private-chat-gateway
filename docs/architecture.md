@@ -11,6 +11,12 @@ flowchart TB
     IDEMP --> WORKER[worker.js]
 
     WORKER --> CONV[src/conversation-service.js]
+    WORKER --> TOPIC[src/topic-binding.js]
+    WORKER --> DELIVERY[src/message-delivery.js]
+    WORKER --> RUNNER[src/delivery-runner.js]
+    TOPIC --> D1
+    RUNNER --> JOBS[src/storage/delivery-store.js]
+    JOBS --> DB
     WORKER --> ADMIN[src/admin-service.js]
     WORKER --> ADMCMD[src/admin-commands.js]
     WORKER --> ACTIONS[src/admin-actions.js]
@@ -54,7 +60,10 @@ flowchart TB
 | `src/admin-commands.js` | `createAdminCommandHandlers()`：群内 `/menu` `/sysinfo` `/stats` `/rank` `/find` `/notes` 与 `adm:*` 回调编排 |
 | `src/admin-actions.js` | `createAdminActions()`：用户状态操作、词库管理与批量清理等管理动作 |
 | `src/verification.js` | `createVerificationModule()`：本地题库 + Turnstile 人机验证编排与待发消息回放 |
-| `src/media-group.js` | `createMediaGroupModule()`：媒体组合并延迟转发与过期清理 |
+| `src/media-group.js` | 相册成员按源消息 ID 聚合，使用 `copyMessages` 批量复制 |
+| `src/topic-binding.js` | D1 正反向话题绑定、旧 KV 迁移、关闭与重开同步 |
+| `src/message-delivery.js` | 消息复制、投递结果分类和消息映射确认 |
+| `src/delivery-runner.js` | 原子认领、限流重试和后台失败结果处理 |
 | `src/spam.js` | `createSpamModule()`：垃圾检测（关键词/链接/重复）与管理员告警、统计 |
 | `src/blocked-words.js` | `getBlockedWords()`：硬编码 + KV 动态屏蔽词库共享读取 |
 | `src/daily-stats.js` | CST 日历日统计 KV 读写共享 |
@@ -107,7 +116,8 @@ flowchart TB
 
 - `processing`：当前请求正在处理。
 - `completed`：处理成功，重复请求直接跳过。
-- `retryable`：上次处理失败且允许再次声明。
+- `retryable`：更新处理失败且允许再次声明。
+- `failed`：已经得到永久失败或结果未知的投递结果，确认 Webhook 并记录原因。
 
 D1 通过 `INSERT OR IGNORE` 和带状态条件的 `UPDATE` 保证并发请求不会同时处理同一个 Update。处理超时的 `processing` 记录可以在超时窗口后重新声明。
 
@@ -151,7 +161,7 @@ Topic 创建同时使用：
 
 ## 管理员回复流
 
-群组消息首先验证发送者是否为管理员。用户 Topic 优先通过 `thread:<topicId>` KV 映射反查用户，必要时执行有限数量的兼容扫描。
+群组消息首先验证发送者是否为管理员。用户 Topic 通过 D1 唯一索引反查。仅当 D1 没有绑定时才读取旧 KV 映射，校验后写入 D1。
 
 管理员可以：
 
@@ -201,6 +211,7 @@ Worker 还组合内置和 KV 动态屏蔽词、链接控制及重复消息检测
 
 - 用户资料和会话状态（含 Topic ID 与创建锁）
 - Telegram Update 幂等状态
+- 已验证待发、限流重试和相册投递任务
 - 双向消息映射
 - 动态内容规则
 - 设置（`settings` 表，当前为预留，无读写代码）
@@ -209,12 +220,10 @@ Worker 还组合内置和 KV 动态屏蔽词、链接控制及重复消息检测
 
 ### KV 短期状态
 
-- 验证状态和验证挑战
-- 待转发消息 ID
+- 验证状态、验证挑战和验证成功前的待发引用
 - 速率限制
 - 管理员检查缓存
 - Topic 健康缓存
-- 媒体组临时数据
 - 动态屏蔽词
 
 实例内 Map 缓存均使用 TTL、容量上限、请求结束清理或 WeakMap 生命周期，避免长寿命 isolate 无界增长。
@@ -225,6 +234,12 @@ Worker 还组合内置和 KV 动态屏蔽词、链接控制及重复消息检测
 - 建话题时按「消息 `from` → KV 快照 → D1 → Telegram getChat」顺序解析资料，避免标题退化为 "User"。
 - 仅当 D1 用户资料稀疏（缺失且解析结果齐全）时，于建话题路径用 `updateUserState` 原子部分更新回填，避免覆盖并发状态操作。
 - 话题标题仅在占位（缺失或为 "User"）时通过 `editForumTopic` 修复，无定时或最小间隔更新。
+
+## 持久化投递与定时恢复
+
+相册和验证通过后的待发消息先把 Telegram 源消息引用写入 D1，随后原子认领。相册按源 ID 排序以保留 Telegram 原始相册分组。收到部分复制结果时保留失败状态，不按不完整的返回数组写入消息映射。普通消息明确收到限流拒绝时持久化重试，并按 `retry_after` 等待。验证回放和普通消息重试共用按来源会话和源消息 ID 建立的任务键。
+
+网络超时、响应无法解析、相册部分复制、已发送但映射保存失败以及认领中断均按结果未知处理。后台补发重新校验当前会话绑定和私聊用户的验证状态。动态群管理员的补发和编辑通知实时查询 Telegram 权限。Topic 已失效且后台任务无法安全交接时，记录失败并提示重发。已处理投递任务保留 7 天。每分钟 Cron 最多认领查询结果中的 10 个到期任务，独立的每日 Cron 即使投递配置异常也继续执行 D1 保留期清理。
 
 ## Scheduled 保留期清理
 

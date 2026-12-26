@@ -82,7 +82,7 @@ export function createTelegramClient({
   const base = resolveApiBase(apiBase, logger);
 
   return {
-    async call(method, body) {
+    async call(method, body, { retryAmbiguous = true } = {}) {
       const startedAt = Date.now();
       let attempt = 0;
 
@@ -104,13 +104,13 @@ export function createTelegramClient({
           } catch (cause) {
             const error = new TelegramApiError('Invalid Telegram API response', {
               category: 'parse_error',
-              retryable: true,
+              retryable: retryAmbiguous,
               status: response.status,
               method,
               attempts: attempt,
               cause,
             });
-            if (attempt >= 2) throw error;
+            if (!retryAmbiguous || attempt >= 2) throw error;
 
             const delay = retryDelay(attempt, random);
             if (Date.now() - startedAt + delay > maxTotalMs) throw error;
@@ -138,6 +138,7 @@ export function createTelegramClient({
             result.description || `Telegram API ${status}`,
             {
               ...classification,
+              retryable: classification.retryable && (retryAmbiguous || status === 429),
               status,
               method,
               attempts: attempt,
@@ -146,7 +147,7 @@ export function createTelegramClient({
           );
 
           const maxAttempts = classification.category === 'rate_limited' ? 2 : 3;
-          if (!classification.retryable || attempt >= maxAttempts) throw error;
+          if (!error.retryable || attempt >= maxAttempts) throw error;
 
           const delay = classification.category === 'rate_limited'
             ? retryAfter * 1000
@@ -167,13 +168,13 @@ export function createTelegramClient({
             category === 'timeout' ? 'Request timeout' : String(caught?.message || caught),
             {
               category,
-              retryable: true,
+              retryable: retryAmbiguous,
               status: 0,
               method,
               attempts: attempt,
             },
           );
-          if (attempt >= 3) throw error;
+          if (!retryAmbiguous || attempt >= 3) throw error;
 
           const delay = retryDelay(attempt, random);
           if (Date.now() - startedAt + delay > maxTotalMs) throw error;

@@ -66,6 +66,8 @@ Telegram Webhook 只接受 `application/json`。所有公开 POST 请求体最�
 
 `ADMIN_IDS` 与 `OWNER_IDS` 应只包含可信 Telegram 用户 ID。
 
+动态 Telegram 群管理员的后台补发和编辑通知会重新查询当前群角色。权限服务暂时不可用时，后台任务按退避策略等待。部署配置中的 `OWNER_IDS` 和 `ADMIN_IDS` 继续作为显式授权。
+
 ## D1 安全
 
 所有用户值均通过 D1 `.bind()` 参数绑定。

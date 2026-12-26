@@ -52,15 +52,18 @@ Scheduled 任务执行以下保留策略：
 | Telegram Update 幂等记录 | 7 天 |
 | 双向消息映射 | 30 天 |
 | 管理员审计记录 | 90 天 |
+| 投递任务记录 | 7 天 |
 
-建议每天执行：
+每分钟恢复待投递任务，每天运行表保留期清理：
 
 ```toml
 [triggers]
-crons = ["0 3 * * *"]
+crons = ["* * * * *", "0 3 * * *"]
 ```
 
-清理任务不删除用户、Topic、规则和管理员主记录。
+清理任务保留用户、Topic、规则和管理员主记录。仅保留原有每日 Cron 时，仍会恢复到期投递，但可能延迟到下一天。
+
+查看 `delivery_jobs` 的 `state`、`error_code` 和 `due_at` 可排查积压。Telegram 限流重试最多认领三次，`delivery_interrupted` 与 `album_partial_delivery` 表示需要人工核对 Telegram 中的实际结果。
 
 如果 Scheduled 任务失败，检查：
 
@@ -72,7 +75,7 @@ crons = ["0 3 * * *"]
 
 ## 代码内可调项
 
-多数行为阈值（验证有效期、限流窗口、媒体组合并延迟、清理批次、消息去重、告警节流等）以 `CONFIG` 常量定义在 `worker.js`，**不属于环境变量**——修改需改代码后重新构建并粘贴 `dist/worker.single.js`。完整清单由 `npm run sync-docs` 生成到 `CLAUDE.md` 的「CONFIG 配置项」索引。
+多数行为阈值（验证有效期、限流窗口、媒体组合并延迟、清理批次、消息去重、告警节流等）以 `CONFIG` 常量定义在 `worker.js`，**不属于环境变量**——修改需改代码后重新构建并粘贴 `dist/worker.single.js`。完整清单由 `pnpm run sync-docs` 生成到 `CLAUDE.md` 的「CONFIG 配置项」索引。
 
 常用可调项示例：
 
@@ -198,19 +201,20 @@ KV 保存短期状态和动态屏蔽词。重要部署前记录：
 
 - 目标版本所需的 KV 和 D1 Bindings 仍然存在。
 - Secrets 和普通变量与目标版本兼容。
-- D1 Schema migrations 是向前幂等创建；代码不会自动执行逆向 migrations。
-- 如果回退版本不认识新字段，应先在预发布环境验证，不要直接修改生产 D1 Schema。
+- D1 migration v2 增加 `users.topic_state` 和 `delivery_jobs`。回退保留新增字段和表，并在预发布环境验证目标 Worker 与该 schema 兼容。
+- 回退到还不处理 `delivery_jobs` 的版本前，清点 `ready` 和 `running` 任务，尽量在当前版本处理到期队列。结果未知的任务需先对照 Telegram 消息核实，避免重复发送。
+- 直接投递时，Telegram 接收与 D1 落库之间仍有中断窗口。Webhook 超时接管会复用已保存的消息映射与任务状态。两者都未保存时，无法仅凭本地数据判定此前是否送达。
 - 回退后重新检查 Webhook、Topic 创建、管理员回复和 Scheduled 任务。
 
 ## 发布检查清单
 
 ### 代码与构建
 
-- [ ] `npm run test:unit` 通过
-- [ ] `npm run test:integration` 通过
-- [ ] `npm test` 通过
-- [ ] `npm run test:coverage` 达到项目基线
-- [ ] `npm run build:single` 成功，`node --check dist/worker.single.js` 通过
+- [ ] `pnpm run test:unit` 通过
+- [ ] `pnpm run test:integration` 通过
+- [ ] `pnpm test` 通过
+- [ ] `pnpm run test:coverage` 达到项目基线
+- [ ] `pnpm run build:single` 成功，`node --check dist/worker.single.js` 通过
 - [ ] `dist/worker.single.js` 已粘贴到 Worker 并 Deploy
 - [ ] `git diff --check` 无错误
 

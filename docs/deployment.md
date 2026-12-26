@@ -9,8 +9,8 @@
 ## 前置条件
 
 - Cloudflare 账号
-- Node.js 20 或更高版本（`^20` / `^22` / `>=24`，用于 `pnpm install`、测试与打包）
-- npm
+- Node.js 22.13 或更高版本（用于 `pnpm install`、测试与打包）
+- pnpm 10.34.9
 - Telegram Bot Token
 - 已开启 Topics 的 Telegram 超级群组
 - 机器人在超级群组中具有发送消息、管理 Topics 和删除消息所需权限
@@ -53,7 +53,7 @@ dist/worker.single.js
 2. 名称随意，例如 `telegram-topic-map`
 3. 稍后绑定变量名必须为 **`TOPIC_MAP`**
 
-用途：验证状态、速率限制、待处理消息、管理员缓存、Topic 健康缓存、媒体组、动态屏蔽词等。
+用途：验证状态、速率限制、待处理消息、管理员缓存、Topic 健康缓存、动态屏蔽词等。
 
 ### 2.3 创建 D1 Database
 
@@ -61,7 +61,7 @@ dist/worker.single.js
 2. 名称建议：`telegram-private-chat-gateway`
 3. 稍后绑定变量名必须为 **`TG_BOT_DB`**
 
-用途：用户与 Topic、信任/封禁、消息映射、规则、角色、审计、Update 幂等、Topic 创建锁等。  
+用途：用户与 Topic、信任/封禁、消息映射、规则、角色、审计、Update 幂等、Topic 创建锁、相册和待投递任务等。
 表结构在**首次业务请求**或 **Cron** 时自动创建，一般无需手写 SQL。
 
 ---
@@ -168,11 +168,11 @@ Turnstile：上述三项**同时存在**时启用；缺任一则使用本地题�
 Worker → **Settings** → **Triggers** → **Cron Triggers** → Add：
 
 ```text
+* * * * *
 0 3 * * *
 ```
 
-每天 UTC 03:00 清理过期幂等记录、消息映射和管理员审计。  
-不删除用户、规则、管理员或 Topic 主记录。
+每分钟 Cron 处理到期验证回放、相册和限流重试，每天 UTC 03:00 Cron 清理过期幂等记录、消息映射和管理员审计。用户、规则、管理员和 Topic 主记录继续保留。
 
 ---
 

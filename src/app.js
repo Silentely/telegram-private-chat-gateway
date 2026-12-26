@@ -9,8 +9,10 @@ import {
 import { ensureMigrations } from './storage/migrations.js';
 import { createD1Storage } from './storage/d1-storage.js';
 import { routeUpdate } from './update-router.js';
+import { createLogger } from './logger.js';
 import { createMaintenanceService } from './maintenance-service.js';
 
+const logger = createLogger();
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
 
 class HttpRequestError extends Error {
@@ -209,8 +211,9 @@ export function createApp({ handleFetch = notFoundHandler } = {}) {
           try {
             return await routeUpdate(update, {
               storage: createD1Storage(normalizedEnv.TG_BOT_DB),
+              onPersistenceError: (error, data) => logger.error('update_delivery_status_write_failed', error, data),
               // 已解析的 update 直传业务层，避免 handleFetch 二次读取/解析请求体
-              handleUpdate: (parsedUpdate) => handleFetch(request, normalizedEnv, ctx, parsedUpdate),
+              handleUpdate: (parsedUpdate, reclaimed) => handleFetch(request, normalizedEnv, ctx, parsedUpdate, reclaimed),
             });
           } catch (error) {
             return httpError(500, `Error: update routing failed: ${error?.message || String(error)}`);

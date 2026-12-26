@@ -55,10 +55,9 @@ openssl rand -hex 32
 
 - 临时验证状态和验证挑战
 - 速率限制
-- 待处理消息 ID
+- 验证通过前的待处理消息 ID
 - 管理员状态缓存
 - Topic 健康缓存
-- 媒体组临时数据
 - 动态屏蔽词
 
 ### `TG_BOT_DB`
@@ -72,6 +71,7 @@ openssl rand -hex 32
 - 管理员角色
 - 管理员审计
 - Telegram Update 幂等记录
+- 已通过验证的待发消息、相册和限流重试任务
 - Topic 创建锁
 
 若误配为字符串变量，Webhook 路径会返回 `D1 'TG_BOT_DB' is a string variable, not a D1 Database binding` 的引导性错误；Cron 路径可能仍显示原始 `db.prepare is not a function`。
@@ -158,11 +158,15 @@ telegram-private-chat-gateway.<subdomain>.workers.dev
 Dashboard：**Settings → Triggers → Cron Triggers**，建议：
 
 ```text
+* * * * *
 0 3 * * *
 ```
 
+每分钟触发投递恢复，每日 UTC 03:00 触发常规清理。
+
 保留期：
 
+- 投递任务：7 天
 - Telegram Update 幂等记录：7 天
 - 消息映射：30 天
 - 管理员审计：90 天

@@ -17,7 +17,7 @@ Telegram Private Chat Gateway securely routes bot private chats into Telegram Fo
 - **Reduced abuse**: Human verification, keyword filtering, link controls, repeated-message detection, and dynamic rules.
 - **Controlled administration**: Explicit Owner, Operator, and Rules Manager permissions.
 - **Traceable state**: D1 stores users, Topics, message links, rules, administrators, and audits.
-- **Serverless operation**: Cloudflare Workers runs the gateway, KV stores temporary state, and Cron removes expired records.
+- **Serverless operation**: Cloudflare Workers runs the gateway, KV stores temporary state, and Cron retries queued Telegram deliveries and removes expired records.
 
 ## Core Capabilities
 
@@ -32,7 +32,7 @@ Telegram Private Chat Gateway securely routes bot private chats into Telegram Fo
 | Role permissions | Recovery Owners, Operators, and Rules Managers |
 | Data and audits | Durable D1 state with administrator audit records |
 | Observability | Structured JSON logs redact message content, credentials, and verification challenge identifiers |
-| Scheduled maintenance | Cron removes expired idempotency records, message links, and administrator audits |
+| Scheduled maintenance | A per-minute Cron retries queued deliveries. A daily Cron removes expired idempotency records, message links, and administrator audits |
 
 ## How It Works
 
@@ -65,7 +65,7 @@ Do not use `wrangler deploy` or Cloudflare Git auto-deploy for production.
 ```bash
 git clone https://github.com/Silentely/telegram-private-chat-gateway.git
 cd telegram-private-chat-gateway
-npm install
+pnpm install
 ```
 
 ### 2. Confirm the single-file bundle
@@ -73,7 +73,7 @@ npm install
 The repository ships `dist/worker.single.js`. Rebuild after source changes (pre-commit also rebuilds on commit):
 
 ```bash
-npm run build:single
+pnpm run build:single
 ```
 
 ### 3. Paste into the Cloudflare Worker
@@ -90,7 +90,7 @@ npm run build:single
 | Secrets `BOT_TOKEN` / `WEBHOOK_SECRET` | Secrets; webhook secret ≥ 32 bytes |
 | Text `SUPERGROUP_ID` | Must start with `-100` |
 | Text `OWNER_IDS` | Recovery owners; strongly recommended |
-| Cron | Recommended: `0 3 * * *` |
+| Cron | Recommended: `* * * * *` for delivery retries and `0 3 * * *` for retention |
 
 Do not put leading spaces in variable names. Full reference: [configuration](docs/configuration.md).
 

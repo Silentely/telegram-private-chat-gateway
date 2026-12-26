@@ -8,6 +8,7 @@ const USER_UPDATE_COLUMNS = {
   isMuted: 'is_muted',
   violationCount: 'violation_count',
   topicId: 'topic_id',
+  topicState: 'topic_state',
   infoCardMessageId: 'info_card_message_id',
   profileSnapshot: 'profile_snapshot',
   lastMessageAt: 'last_message_at',
@@ -50,6 +51,7 @@ function buildD1Storage(db) {
       isMuted: Boolean(row.is_muted),
       violationCount: Number(row.violation_count || 0),
       topicId: row.topic_id == null ? null : String(row.topic_id),
+      topicState: row.topic_state ?? null,
       infoCardMessageId: row.info_card_message_id == null
         ? null
         : String(row.info_card_message_id),
@@ -151,6 +153,15 @@ function buildD1Storage(db) {
       return mapUser(row);
     },
 
+    async listBoundTopicUsers(after, limit) {
+      const { results } = await db.prepare(`
+        SELECT user_id FROM users
+        WHERE topic_id IS NOT NULL AND user_id > ?
+        ORDER BY user_id LIMIT ?
+      `).bind(after, limit).all();
+      return results.map(row => String(row.user_id));
+    },
+
     async updateUserState(userId, changes) {
       const entries = Object.entries(changes)
         .filter(([key]) => USER_UPDATE_COLUMNS[key]);
@@ -163,6 +174,27 @@ function buildD1Storage(db) {
         WHERE user_id = ?
       `).bind(...values, Date.now(), String(userId)).run();
       return storage.getUser(userId);
+    },
+
+    async adoptLegacyTopic(userId, topicId, closed, now = Date.now()) {
+      await db.prepare(`
+        UPDATE OR IGNORE users
+        SET topic_id = ?, topic_state = CASE WHEN status = 'closed' THEN 'closed' ELSE ? END,
+            updated_at = ?
+        WHERE user_id = ? AND topic_id IS NULL AND topic_state IS NULL
+          AND (topic_lock_until IS NULL OR topic_lock_until < ?)
+      `).bind(String(topicId), closed ? 'closed' : 'open', now, String(userId), now).run();
+      return storage.getUser(userId);
+    },
+
+    async setTopicClosed(userId, topicId, closed, now = Date.now()) {
+      const result = await db.prepare(`
+        UPDATE users
+        SET topic_state = ?, status = CASE WHEN status = 'banned' THEN status ELSE ? END,
+            updated_at = ?
+        WHERE user_id = ? AND topic_id = ?
+      `).bind(closed ? 'closed' : 'open', closed ? 'closed' : 'active', now, String(userId), String(topicId)).run();
+      return result.meta?.changes === 1;
     },
 
     async acquireTopicLock(userId, token, now, ttlMs = 30000) {
@@ -191,7 +223,7 @@ function buildD1Storage(db) {
     async setTopic(userId, topicId, token, now = Date.now()) {
       const result = await db.prepare(`
         UPDATE users
-        SET topic_id = ?, topic_lock_token = NULL, topic_lock_until = NULL,
+        SET topic_id = ?, topic_state = 'open', topic_lock_token = NULL, topic_lock_until = NULL,
             updated_at = ?
         WHERE user_id = ? AND topic_lock_token = ?
       `).bind(String(topicId), now, String(userId), token).run();
@@ -201,7 +233,8 @@ function buildD1Storage(db) {
     async clearTopic(userId, topicId, now = Date.now()) {
       const result = await db.prepare(`
         UPDATE users
-        SET topic_id = NULL, topic_lock_token = NULL, topic_lock_until = NULL,
+        SET topic_id = NULL, topic_state = 'detached',
+            status = CASE WHEN status = 'closed' THEN 'active' ELSE status END, topic_lock_token = NULL, topic_lock_until = NULL,
             updated_at = ?
         WHERE user_id = ? AND topic_id = ?
       `).bind(now, String(userId), String(topicId)).run();
@@ -412,6 +445,14 @@ function buildD1Storage(db) {
       `).bind(now, String(updateId)).run();
     },
 
+    async failUpdate(updateId, errorCode, now) {
+      await db.prepare(`
+        UPDATE processed_updates
+        SET status = 'failed', completed_at = ?, error_code = ?
+        WHERE update_id = ?
+      `).bind(now, errorCode, String(updateId)).run();
+    },
+
     async markUpdateRetryable(updateId, errorCode) {
       await db.prepare(`
         UPDATE processed_updates
@@ -541,7 +582,7 @@ function buildD1Storage(db) {
       if (!ids.length) return new Map();
       const placeholders = ids.map(() => '?').join(', ');
       const result = await db.prepare(`
-        SELECT user_id, username, first_name, last_name, last_message_at, topic_id, status, trust_level
+        SELECT user_id, username, first_name, last_name, last_message_at, topic_id, topic_state, status, trust_level
         FROM users
         WHERE user_id IN (${placeholders})
       `).bind(...ids).all();

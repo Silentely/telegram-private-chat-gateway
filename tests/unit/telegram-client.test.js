@@ -222,3 +222,11 @@ describe('classifyTelegramError（错误分类）', () => {
       .toMatchObject({ category: 'invalid_request', retryable: false });
   });
 });
+
+it('有副作用的发送遇到网络异常时只尝试一次', async () => {
+  const fetchImpl = vi.fn().mockRejectedValue(new Error('connection closed'));
+  const client = createTelegramClient({ botToken: 'test', fetchImpl, sleep: async () => {} });
+  await expect(client.call('copyMessage', {}, { retryAmbiguous: false }))
+    .rejects.toMatchObject({ category: 'network', attempts: 1 });
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+});

@@ -186,7 +186,7 @@ describe('D1 migrations', () => {
     await ensureMigrations(db, 1000);
     await ensureMigrations(db, 2000);
 
-    expect(db._table('schema_migrations')).toHaveLength(1);
+    expect(db._table('schema_migrations')).toHaveLength(2);
     expect(db._table('schema_migrations')[0]).toMatchObject({
       version: 1,
       name: 'initial_schema',

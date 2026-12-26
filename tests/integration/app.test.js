@@ -59,7 +59,22 @@ describe('createApp', () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.ok).toBe(true);
-    expect(body.schemaVersion).toBe(1);
+    expect(body.schemaVersion).toBe(2);
+  });
+
+  it('Webhook 自动迁移后接受消息更新', async () => {
+    const env = createMockEnv();
+    const app = createApp({ handleFetch: async () => new Response('OK') });
+    const response = await app.fetch(new Request('https://worker.test/', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-telegram-bot-api-secret-token': env.WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({ update_id: 88, message: { chat: { type: 'private', id: 7 } } }),
+    }), env, { waitUntil() {} });
+    expect(response.status).toBe(200);
+    expect(env.TG_BOT_DB._table('schema_migrations').at(-1).version).toBe(2);
   });
 
   it('缺少 SUPERGROUP_ID 时错误附带运行时在位诊断', async () => {

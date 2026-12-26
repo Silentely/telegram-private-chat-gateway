@@ -132,59 +132,68 @@ pnpm run sync-docs
 
 ## 关键函数索引（自动生成）
 
-> 由 `scripts/sync-claude-md.js` 自动生成，最后同步：2026-08-27。
+> 由 `scripts/sync-claude-md.js` 自动生成，最后同步：2026-12-26。
 
 ### worker.js 主函数
 
 | 函数 | 行号 | 职责 |
 |------|------|------|
-| `setBoundedCache` | L121 | — |
-| `recordSystemError` | L144 | — |
-| `ephemeralStore` | L255 | — |
-| `getVerificationState` | L259 | — |
-| `getStoredRules` | L275 | — |
-| `evaluateLegacyPolicy` | L285 | — |
-| `createLegacyConversationService` | L304 | — |
-| `parseIdAllowlistSet` | L317 | — |
-| `parseIdAllowlist` | L336 | — |
-| `idAllowlistHas` | L340 | — |
-| `createLegacyAdminService` | L344 | — |
-| `setPersistentTrust` | L354 | — |
-| `readLegacyKvUser` | L368 | 替代已删除的 createKVStorage 模块，仅保留 setPersistentTrust 需要的字段。 |
-| `saveLegacyMessageLink` | L380 | — |
-| `secureRandomInt` | L399 | 加密安全的随机数生成（拒绝采样消除取模偏差） |
-| `safeGetJSON` | L413 | 安全的 JSON 获取 |
-| `verifyJsonResponse` | L431 | 验证相关 JSON 响应统一禁用缓存：验证 code 单次有效，任何缓存都会导致过期误判 |
-| `isSparseTelegramFrom` | L444 | 判断 Telegram from 是否缺少可用于话题标题的资料字段。 |
-| `profileFingerprint` | L460 | 用户资料极少变动，高频消息流可把「每消息一次 KV put」降为「资料变化时才写」。 |
-| `saveUserProfileSnapshot` | L464 | — |
-| `resolveUserFromForTopic` | L489 | 修复 Turnstile 验证通过后 fakeMsg 仅含 id 导致标题变成「User」的问题。 |
-| `getOrCreateUserTopicRec` | L553 | — |
-| `probeForumThread` | L640 | — |
-| `resetUserVerificationAndRequireReverify` | L696 | — |
-| `parseAdminIdAllowlist` | L722 | — |
-| `isAdminUser` | L727 | — |
-| `getAllKeys` | L766 | 获取所有 KV keys（处理分页；maxPages=0 表示不限制页数） |
-| `shuffleArray` | L782 | Fisher-Yates 洗牌算法 |
-| `checkRateLimit` | L792 | 速率限制检查 |
-| `sendHourlyNotice` | L1122 | 低频状态（封禁/静音）每小时最多提醒一次：避免用户反复发送时被重复打扰。 |
-| `handlePrivateMessage` | L1134 | — |
-| `forwardToTopic` | L1246 | 职责：前置检查 → 获取/创建话题 → 健康检查 → 执行转发 |
-| `checkThreadHealth` | L1353 | 话题健康检查 — 双层缓存（内存 + KV）+ 探测 |
-| `executeMessageForward` | L1416 | 执行消息转发 — forwardMessage → copyMessage 降级 + 重定向检测 |
-| `handleForwardRedirect` | L1460 | 处理转发重定向 — 删除误投消息 + 触发重建 |
-| `notifyAdmin` | L1492 | 同类型告警按 ALERT_THROTTLE_MS 节流；发送失败仅记录日志，不得影响主流程。 |
-| `handleForwardFailure` | L1511 | 处理转发失败 — 话题丢失检测 + copyMessage 降级 + 通知管理员 |
-| `removeCommandBotSuffix` | L1569 | 例如：/listwords@callcosr_bot -> /listwords |
-| `handleAdminReply` | L1575 | — |
-| `isOwnerUser` | L1589 | --- 管理员命令处理函数 --- |
-| `resolveThreadIdForUser` | L1597 | — |
-| `_handleAdminReplyInner` | L1614 | 职责：权限检查 → 全局命令路由 → 用户反查 → 话题内指令路由 → 消息转发 |
-| `createTopic` | L1819 | 为话题建立 thread->user 映射，避免管理员命令时全量 KV 反查 |
-| `updateThreadStatus` | L1833 | 更新话题状态 |
-| `buildTopicTitle` | L1878 | 资料缺失时勿在调用方传入仅 { id } 的 from（会退化为 "User"）；应先 resolveUserFromForTopic。 |
-| `getTelegramClient` | L1907 | — |
-| `tgCall` | L1925 | 改进的 Telegram API 调用（添加超时和 HTTPS 强制） |
+| `setBoundedCache` | L116 | — |
+| `recordSystemError` | L139 | — |
+| `ephemeralStore` | L261 | — |
+| `getVerificationState` | L265 | — |
+| `getStoredRules` | L281 | — |
+| `evaluateLegacyPolicy` | L291 | — |
+| `createLegacyConversationService` | L310 | — |
+| `parseIdAllowlistSet` | L326 | — |
+| `parseIdAllowlist` | L345 | — |
+| `idAllowlistHas` | L349 | — |
+| `createLegacyAdminService` | L353 | — |
+| `setPersistentTrust` | L364 | — |
+| `saveMessageLink` | L372 | — |
+| `secureRandomInt` | L391 | 加密安全的随机数生成（拒绝采样消除取模偏差） |
+| `safeGetJSON` | L405 | 安全的 JSON 获取 |
+| `verifyJsonResponse` | L423 | 验证相关 JSON 响应统一禁用缓存：验证 code 单次有效，任何缓存都会导致过期误判 |
+| `isSparseTelegramFrom` | L436 | 判断 Telegram from 是否缺少可用于话题标题的资料字段。 |
+| `profileFingerprint` | L452 | 用户资料极少变动，高频消息流可把「每消息一次 KV put」降为「资料变化时才写」。 |
+| `saveUserProfileSnapshot` | L456 | — |
+| `resolveUserFromForTopic` | L481 | 修复 Turnstile 验证通过后 fakeMsg 仅含 id 导致标题变成「User」的问题。 |
+| `getOrCreateUserTopicRec` | L545 | — |
+| `probeForumThread` | L623 | — |
+| `resetUserVerificationAndRequireReverify` | L679 | — |
+| `parseAdminIdAllowlist` | L710 | — |
+| `isConfiguredAdmin` | L715 | — |
+| `getGroupAdminStatus` | L719 | — |
+| `isAdminUser` | L726 | — |
+| `shuffleArray` | L757 | Fisher-Yates 洗牌算法 |
+| `checkRateLimit` | L767 | 速率限制检查 |
+| `sendHourlyNotice` | L1114 | 低频状态（封禁/静音）每小时最多提醒一次：避免用户反复发送时被重复打扰。 |
+| `handlePrivateMessage` | L1126 | — |
+| `forwardToTopic` | L1243 | 职责：前置检查 → 获取/创建话题 → 健康检查 → 执行转发 |
+| `checkThreadHealth` | L1337 | 话题健康检查 — 双层缓存（内存 + KV）+ 探测 |
+| `executeMessageForward` | L1400 | 执行消息转发 — forwardMessage → copyMessage 降级 + 重定向检测 |
+| `handleForwardRedirect` | L1437 | 处理转发重定向 — 删除误投消息 + 触发重建 |
+| `notifyAdmin` | L1470 | 同类型告警按 ALERT_THROTTLE_MS 节流；发送失败仅记录日志，不得影响主流程。 |
+| `handleForwardFailure` | L1489 | 处理转发失败 — 话题丢失检测 + copyMessage 降级 + 通知管理员 |
+| `removeCommandBotSuffix` | L1544 | 例如：/listwords@callcosr_bot -> /listwords |
+| `handleAdminReply` | L1550 | — |
+| `isOwnerUser` | L1565 | --- 管理员命令处理函数 --- |
+| `resolveThreadIdForUser` | L1573 | — |
+| `_handleAdminReplyInner` | L1582 | 职责：权限检查 → 全局命令路由 → 用户反查 → 话题内指令路由 → 消息转发 |
+| `findPreviousDelivery` | L1731 | — |
+| `trackDeliveryResult` | L1751 | — |
+| `enqueueVerificationReplay` | L1771 | — |
+| `runVerificationReplay` | L1781 | — |
+| `userDeliveryBlocked` | L1785 | — |
+| `deliverQueuedMessage` | L1794 | — |
+| `notifyReplyDelivery` | L1846 | — |
+| `notifyQueuedDeliveryFailure` | L1860 | — |
+| `createTopic` | L1875 | ---------------- 其他辅助函数 ---------------- |
+| `updateThreadStatus` | L1883 | — |
+| `buildTopicTitle` | L1891 | 资料缺失时勿在调用方传入仅 { id } 的 from（会退化为 "User"）；应先 resolveUserFromForTopic。 |
+| `getTelegramClient` | L1920 | — |
+| `tgCall` | L1942 | — |
+| `runScheduled` | L1972 | — |
 
 ### src/utils.js 纯函数
 
@@ -227,7 +236,6 @@ pnpm run sync-docs
 | `VERIFY_ID_LENGTH` |
 | `VERIFY_EXPIRE_SECONDS` |
 | `VERIFIED_EXPIRE_SECONDS` |
-| `MEDIA_GROUP_EXPIRE_SECONDS` |
 | `MEDIA_GROUP_DELAY_MS` |
 | `PENDING_MAX_MESSAGES` |
 | `ADMIN_CACHE_TTL_SECONDS` |
@@ -235,6 +243,7 @@ pnpm run sync-docs
 | `RATE_LIMIT_MESSAGE` |
 | `RATE_LIMIT_VERIFY` |
 | `RATE_LIMIT_WINDOW` |
+| `RATE_LIMIT_VERIFY_CALLBACK` |
 | `BUTTON_COLUMNS` |
 | `MAX_TITLE_LENGTH` |
 | `MAX_NAME_LENGTH` |
@@ -252,7 +261,6 @@ pnpm run sync-docs
 | `SPAM_SILENCE_MODE` |
 | `ALERT_THROTTLE_MS` |
 | `WORD_MAX_LENGTH` |
-| `MEDIA_GROUP_CLEANUP_PROBABILITY` |
 | `RETRY_COUNT_TTL_SECONDS` |
 
 <!-- AUTO-GENERATED END: config -->

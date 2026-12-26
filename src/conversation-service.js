@@ -25,6 +25,7 @@ export function createConversationService({
   storage,
   telegram,
   policy,
+  authorizeAdminEdit,
   now = Date.now,
 }) {
   async function evaluate(message, user) {
@@ -89,6 +90,8 @@ export function createConversationService({
     if (!link) return { status: 'missing_link' };
     const contentSnapshot = snapshotMessage(message);
     if (hashContent(contentSnapshot) === link.contentHash) return { status: 'unchanged' };
+
+    if (authorizeAdminEdit && !await authorizeAdminEdit(message.from?.id)) return { status: 'unauthorized' };
 
     await telegram.call('sendMessage', {
       chat_id: link.userId,

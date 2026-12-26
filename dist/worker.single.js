@@ -258,16 +258,48 @@ var VERSION_1_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_admin_audit_created_at
     ON admin_audit_log(created_at)`
 ];
+var VERSION_2_STATEMENTS = [
+  "ALTER TABLE users ADD COLUMN topic_state TEXT",
+  `CREATE TABLE IF NOT EXISTS delivery_jobs (
+    job_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    pending TEXT NOT NULL,
+    inflight TEXT,
+    state TEXT NOT NULL DEFAULT 'ready',
+    due_at INTEGER NOT NULL,
+    pending_due_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    claimed_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    last_failed TEXT,
+    seen TEXT NOT NULL DEFAULT '{}'
+  )`,
+  "CREATE INDEX IF NOT EXISTS idx_delivery_jobs_due ON delivery_jobs(state, due_at)",
+  "CREATE INDEX IF NOT EXISTS idx_delivery_jobs_claimed ON delivery_jobs(claimed_at) WHERE state = 'running'"
+];
 async function runMigrations(db, now) {
   await db.prepare(SCHEMA_MIGRATIONS_SQL).run();
-  const applied = await db.prepare(
+  const getVersion = async () => Number((await db.prepare(
     "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
-  ).first();
-  if (Number(applied?.version ?? 0) >= 1) return;
-  await db.batch(VERSION_1_STATEMENTS.map((sql) => db.prepare(sql)));
-  await db.prepare(
-    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)"
-  ).bind(1, "initial_schema", now).run();
+  ).first())?.version ?? 0);
+  const applied = await getVersion();
+  const migrations = [
+    [1, "initial_schema", VERSION_1_STATEMENTS],
+    [2, "topic_state_and_delivery_jobs", VERSION_2_STATEMENTS]
+  ];
+  for (const [version, name, statements] of migrations) {
+    if (applied >= version) continue;
+    try {
+      await db.batch([
+        ...statements.map((sql) => db.prepare(sql)),
+        db.prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").bind(version, name, now)
+      ]);
+    } catch (error) {
+      if (await getVersion() < version) throw error;
+    }
+  }
 }
 function ensureMigrations(db, now = Date.now()) {
   if (!db || typeof db !== "object" && typeof db !== "function") {
@@ -294,6 +326,7 @@ var USER_UPDATE_COLUMNS = {
   isMuted: "is_muted",
   violationCount: "violation_count",
   topicId: "topic_id",
+  topicState: "topic_state",
   infoCardMessageId: "info_card_message_id",
   profileSnapshot: "profile_snapshot",
   lastMessageAt: "last_message_at"
@@ -331,6 +364,7 @@ function buildD1Storage(db) {
       isMuted: Boolean(row.is_muted),
       violationCount: Number(row.violation_count || 0),
       topicId: row.topic_id == null ? null : String(row.topic_id),
+      topicState: row.topic_state ?? null,
       infoCardMessageId: row.info_card_message_id == null ? null : String(row.info_card_message_id),
       profileSnapshot: row.profile_snapshot ?? null,
       topicLockToken: row.topic_lock_token ?? null,
@@ -428,6 +462,14 @@ function buildD1Storage(db) {
       `).bind(String(topicId)).first();
       return mapUser(row);
     },
+    async listBoundTopicUsers(after, limit) {
+      const { results } = await db.prepare(`
+        SELECT user_id FROM users
+        WHERE topic_id IS NOT NULL AND user_id > ?
+        ORDER BY user_id LIMIT ?
+      `).bind(after, limit).all();
+      return results.map((row) => String(row.user_id));
+    },
     async updateUserState(userId, changes) {
       const entries = Object.entries(changes).filter(([key]) => USER_UPDATE_COLUMNS[key]);
       if (entries.length === 0) return storage.getUser(userId);
@@ -439,6 +481,25 @@ function buildD1Storage(db) {
         WHERE user_id = ?
       `).bind(...values, Date.now(), String(userId)).run();
       return storage.getUser(userId);
+    },
+    async adoptLegacyTopic(userId, topicId, closed, now = Date.now()) {
+      await db.prepare(`
+        UPDATE OR IGNORE users
+        SET topic_id = ?, topic_state = CASE WHEN status = 'closed' THEN 'closed' ELSE ? END,
+            updated_at = ?
+        WHERE user_id = ? AND topic_id IS NULL AND topic_state IS NULL
+          AND (topic_lock_until IS NULL OR topic_lock_until < ?)
+      `).bind(String(topicId), closed ? "closed" : "open", now, String(userId), now).run();
+      return storage.getUser(userId);
+    },
+    async setTopicClosed(userId, topicId, closed, now = Date.now()) {
+      const result = await db.prepare(`
+        UPDATE users
+        SET topic_state = ?, status = CASE WHEN status = 'banned' THEN status ELSE ? END,
+            updated_at = ?
+        WHERE user_id = ? AND topic_id = ?
+      `).bind(closed ? "closed" : "open", closed ? "closed" : "active", now, String(userId), String(topicId)).run();
+      return result.meta?.changes === 1;
     },
     async acquireTopicLock(userId, token, now, ttlMs = 3e4) {
       const result = await db.prepare(`
@@ -464,7 +525,7 @@ function buildD1Storage(db) {
     async setTopic(userId, topicId, token, now = Date.now()) {
       const result = await db.prepare(`
         UPDATE users
-        SET topic_id = ?, topic_lock_token = NULL, topic_lock_until = NULL,
+        SET topic_id = ?, topic_state = 'open', topic_lock_token = NULL, topic_lock_until = NULL,
             updated_at = ?
         WHERE user_id = ? AND topic_lock_token = ?
       `).bind(String(topicId), now, String(userId), token).run();
@@ -473,7 +534,8 @@ function buildD1Storage(db) {
     async clearTopic(userId, topicId, now = Date.now()) {
       const result = await db.prepare(`
         UPDATE users
-        SET topic_id = NULL, topic_lock_token = NULL, topic_lock_until = NULL,
+        SET topic_id = NULL, topic_state = 'detached',
+            status = CASE WHEN status = 'closed' THEN 'active' ELSE status END, topic_lock_token = NULL, topic_lock_until = NULL,
             updated_at = ?
         WHERE user_id = ? AND topic_id = ?
       `).bind(now, String(userId), String(topicId)).run();
@@ -677,6 +739,13 @@ function buildD1Storage(db) {
         WHERE update_id = ?
       `).bind(now, String(updateId)).run();
     },
+    async failUpdate(updateId, errorCode, now) {
+      await db.prepare(`
+        UPDATE processed_updates
+        SET status = 'failed', completed_at = ?, error_code = ?
+        WHERE update_id = ?
+      `).bind(now, errorCode, String(updateId)).run();
+    },
     async markUpdateRetryable(updateId, errorCode) {
       await db.prepare(`
         UPDATE processed_updates
@@ -798,7 +867,7 @@ function buildD1Storage(db) {
       if (!ids.length) return /* @__PURE__ */ new Map();
       const placeholders = ids.map(() => "?").join(", ");
       const result = await db.prepare(`
-        SELECT user_id, username, first_name, last_name, last_message_at, topic_id, status, trust_level
+        SELECT user_id, username, first_name, last_name, last_message_at, topic_id, topic_state, status, trust_level
         FROM users
         WHERE user_id IN (${placeholders})
       `).bind(...ids).all();
@@ -851,7 +920,9 @@ function webhookResponse(message, status = 200) {
 async function routeUpdate(update, {
   storage,
   handleUpdate,
-  now = Date.now
+  now = Date.now,
+  onPersistenceError = () => {
+  }
 }) {
   const updateId = update?.update_id;
   if (updateId === void 0 || updateId === null) {
@@ -868,7 +939,15 @@ async function routeUpdate(update, {
   }
   if (claim === "duplicate") return webhookResponse("OK");
   try {
-    const response = await handleUpdate(update);
+    const response = await handleUpdate(update, claim === "reclaimed");
+    if (response?.deliveryError) {
+      try {
+        await storage.failUpdate(updateId, response.deliveryError, now());
+      } catch (error) {
+        onPersistenceError(error, { updateId });
+      }
+      return webhookResponse("OK");
+    }
     if (response instanceof Response && response.status >= 500) {
       try {
         await storage.markUpdateRetryable(updateId, `http_${response.status}`);
@@ -897,6 +976,138 @@ async function routeUpdate(update, {
   }
 }
 
+// src/logger.js
+var REDACTED_KEYS = /* @__PURE__ */ new Set([
+  "bot_token",
+  "turnstile_secret_key",
+  "webhook_secret",
+  "bottoken",
+  "turnstiletoken",
+  "webhooksecret",
+  "verifycode",
+  "verifyid",
+  "text",
+  "caption",
+  // 通用凭据/敏感字段（精确键名匹配，防新增日志误带）
+  "token",
+  "secret",
+  "phone",
+  "password",
+  "passcode",
+  "auth_key",
+  "api_hash",
+  "access_hash",
+  "session_key",
+  "private_key"
+]);
+function redactValue(key, value, seen) {
+  if (REDACTED_KEYS.has(String(key).toLowerCase())) return "[REDACTED]";
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue("", item, seen));
+  }
+  if (value && typeof value === "object") {
+    if (seen.has(value)) return "[Circular]";
+    seen.add(value);
+    const redacted = Object.fromEntries(
+      Object.entries(value).map(([childKey, childValue]) => [
+        childKey,
+        redactValue(childKey, childValue, seen)
+      ])
+    );
+    seen.delete(value);
+    return redacted;
+  }
+  return value;
+}
+function redactLogData(data = {}) {
+  return redactValue("", data, /* @__PURE__ */ new WeakSet());
+}
+function safeStringify(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    try {
+      return String(value);
+    } catch {
+      return "[Unserializable]";
+    }
+  }
+}
+function errorMessage(value) {
+  if (value instanceof Error) return value.message;
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value !== null && typeof value === "object") {
+    const message = value.message;
+    if (typeof message === "string") return message;
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return "[Unserializable Error]";
+    }
+  }
+  if (value === void 0 || value === null) return "unknown";
+  return String(value);
+}
+var LOG_MAX_BYTES = 32 * 1024;
+var LOG_TRUNCATED_SUFFIX = "\u2026[truncated]";
+function capLogLine(output) {
+  if (output.length * 3 <= LOG_MAX_BYTES) return output;
+  const encoder = new TextEncoder();
+  if (encoder.encode(output).byteLength <= LOG_MAX_BYTES) return output;
+  const budget = LOG_MAX_BYTES - encoder.encode(LOG_TRUNCATED_SUFFIX).byteLength;
+  let bytes = 0;
+  let end = 0;
+  for (const char of output) {
+    const charBytes = encoder.encode(char).byteLength;
+    if (bytes + charBytes > budget) break;
+    bytes += charBytes;
+    end += char.length;
+  }
+  return `${output.slice(0, end)}${LOG_TRUNCATED_SUFFIX}`;
+}
+function createLogger(baseContext = {}, sink = console, options = {}) {
+  const { onError } = options;
+  function emit(level, action, data = {}) {
+    const method = level.toLowerCase();
+    const log = redactLogData({
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      level,
+      action,
+      ...baseContext,
+      ...data
+    });
+    const output = capLogLine(safeStringify(log));
+    try {
+      const target = typeof sink?.[method] === "function" ? sink[method] : sink?.log;
+      if (typeof target === "function") target.call(sink, output);
+    } catch {
+    }
+  }
+  return {
+    info(action, data = {}) {
+      emit("INFO", action, data);
+    },
+    warn(action, data = {}) {
+      emit("WARN", action, data);
+    },
+    error(action, error, data = {}) {
+      emit("ERROR", action, {
+        error: errorMessage(error),
+        stack: error instanceof Error ? error.stack : void 0,
+        ...data
+      });
+      try {
+        onError?.(action, error, data);
+      } catch {
+      }
+    },
+    debug(action, data = {}) {
+      emit("DEBUG", action, data);
+    }
+  };
+}
+
 // src/maintenance-service.js
 var DAY_MS = 24 * 60 * 60 * 1e3;
 function createMaintenanceService({ storage }) {
@@ -916,6 +1127,7 @@ function createMaintenanceService({ storage }) {
 }
 
 // src/app.js
+var logger = createLogger();
 var MAX_REQUEST_BODY_BYTES = 1024 * 1024;
 var HttpRequestError = class extends Error {
   constructor(status, message) {
@@ -1073,8 +1285,9 @@ function createApp({ handleFetch = notFoundHandler } = {}) {
           try {
             return await routeUpdate(update, {
               storage: createD1Storage(normalizedEnv.TG_BOT_DB),
+              onPersistenceError: (error, data) => logger.error("update_delivery_status_write_failed", error, data),
               // 已解析的 update 直传业务层，避免 handleFetch 二次读取/解析请求体
-              handleUpdate: (parsedUpdate) => handleFetch(request, normalizedEnv, ctx, parsedUpdate)
+              handleUpdate: (parsedUpdate, reclaimed) => handleFetch(request, normalizedEnv, ctx, parsedUpdate, reclaimed)
             });
           } catch (error) {
             return httpError(500, `Error: update routing failed: ${error?.message || String(error)}`);
@@ -1690,6 +1903,7 @@ ${escapeHtml(existing)}
   /** v1:* 资料卡回调与后台菜单文案 */
   adminMenuTitle: "\u7BA1\u7406\u540E\u53F0",
   cbInvalidOperation: "\u65E0\u6548\u64CD\u4F5C",
+  actionFailed: "\u26A0\uFE0F \u65E0\u6CD5\u786E\u8BA4\u64CD\u4F5C\u5B8C\u6210\uFF0C\u8BF7\u68C0\u67E5\u7528\u6237\u72B6\u6001\u3002",
   userNotFound: "\u7528\u6237\u4E0D\u5B58\u5728",
   processed: "\u5DF2\u5904\u7406",
   backendConnected: "\u540E\u53F0\u8FDE\u63A5\u6B63\u5E38",
@@ -1702,7 +1916,7 @@ ${escapeHtml(existing)}
       case "ban":
         return before?.status === "banned" ? "\u5DF2\u89E3\u5C01" : "\u5DF2\u5C01\u7981";
       case "close":
-        return before?.status === "closed" ? "\u5DF2\u6253\u5F00\u5BF9\u8BDD" : "\u5DF2\u5173\u95ED\u5BF9\u8BDD";
+        return (before?.topicState ?? before?.status) === "closed" ? "\u5DF2\u6253\u5F00\u5BF9\u8BDD" : "\u5DF2\u5173\u95ED\u5BF9\u8BDD";
       case "mute":
         return before?.isMuted ? "\u5DF2\u53D6\u6D88\u9759\u97F3" : "\u5DF2\u9759\u97F3";
       default:
@@ -1771,7 +1985,8 @@ function createAdminService({
   randomId = () => crypto.randomUUID(),
   now = Date.now,
   onRulesChanged = () => {
-  }
+  },
+  logger: logger2
 }) {
   const owners = new Set(ownerIds.map(String));
   async function authorize(adminId, action) {
@@ -1807,7 +2022,7 @@ function createAdminService({
     if (parts.length === 3 && parts[0] === "v1" && parts[1] === "admin" && parts[2] === "status") {
       permission = "admin.menu";
     } else if (parts.length === 4 && parts[0] === "v1" && parts[1] === "user" && /^\d{1,20}$/.test(parts[3])) {
-      permission = USER_CALLBACK_ACTIONS[parts[2]] || null;
+      permission = Object.hasOwn(USER_CALLBACK_ACTIONS, parts[2]) ? USER_CALLBACK_ACTIONS[parts[2]] : null;
       resourceId = parts[3];
     }
     if (!permission) {
@@ -1830,19 +2045,61 @@ function createAdminService({
         });
         return { status: "missing_user" };
       }
-      const action = parts[2];
-      const changes = action === "trust" ? { trustLevel: before.trustLevel === "trusted" ? "normal" : "trusted" } : action === "ban" ? { status: before.status === "banned" ? "active" : "banned" } : action === "close" ? { status: before.status === "closed" ? "active" : "closed" } : { isMuted: !before.isMuted };
-      const after = await storage.updateUserState(resourceId, changes);
-      await storage.appendAudit?.({
-        id: randomId(),
-        adminId: String(adminId),
-        action: permission,
-        resourceType: "user",
-        resourceId,
-        beforeState: before,
-        afterState: after,
-        createdAt: now()
-      });
+      try {
+        const action = parts[2];
+        let changes;
+        let clearRestriction;
+        switch (action) {
+          case "trust":
+            changes = { trustLevel: before.trustLevel === "trusted" ? "normal" : "trusted" };
+            break;
+          case "ban": {
+            const banned = before.status === "banned" || await ephemeralStore2?.getUserRestriction?.(resourceId, "banned");
+            const closed = (before.topicState ?? before.status) === "closed";
+            changes = { status: banned ? closed ? "closed" : "active" : "banned" };
+            if (banned) {
+              before = { ...before, status: "banned" };
+              clearRestriction = "banned";
+            }
+            break;
+          }
+          case "close": {
+            const closed = (before.topicState ?? before.status) === "closed";
+            changes = { status: before.status === "banned" ? "banned" : closed ? "active" : "closed" };
+            if (before.topicId) changes.topicState = closed ? "open" : "closed";
+            break;
+          }
+          case "mute": {
+            const muted = before.isMuted || await ephemeralStore2?.getUserRestriction?.(resourceId, "muted");
+            if (muted) {
+              before = { ...before, isMuted: true };
+              clearRestriction = "muted";
+            }
+            changes = { isMuted: !muted };
+            break;
+          }
+        }
+        const after = await storage.updateUserState(resourceId, changes);
+        if (clearRestriction) await ephemeralStore2?.clearUserRestriction?.(resourceId, clearRestriction);
+        await storage.appendAudit?.({
+          id: randomId(),
+          adminId: String(adminId),
+          action: permission,
+          resourceId,
+          resourceType: "user",
+          beforeState: before,
+          afterState: after,
+          createdAt: now()
+        });
+      } catch (error) {
+        logger2?.error("admin_user_action_failed", error, { userId: resourceId, action: permission });
+        await telegram.call("answerCallbackQuery", {
+          callback_query_id: query.id,
+          text: ADMIN_COPY.actionFailed,
+          show_alert: true
+        });
+        return { status: "failed" };
+      }
     }
     const responseText = resourceId ? ADMIN_COPY.v1ActionResult(parts[2], before) : ADMIN_COPY.backendConnected;
     await telegram.call("answerCallbackQuery", {
@@ -1911,6 +2168,7 @@ function createConversationService({
   storage,
   telegram,
   policy,
+  authorizeAdminEdit,
   now = Date.now
 }) {
   async function evaluate(message, user) {
@@ -1969,6 +2227,7 @@ function createConversationService({
     if (!link) return { status: "missing_link" };
     const contentSnapshot = snapshotMessage(message);
     if (hashContent(contentSnapshot) === link.contentHash) return { status: "unchanged" };
+    if (authorizeAdminEdit && !await authorizeAdminEdit(message.from?.id)) return { status: "unauthorized" };
     await telegram.call("sendMessage", {
       chat_id: link.userId,
       text: USER_COPY.adminEditedReply(link.contentSnapshot || "(\u7A7A)", contentSnapshot || "(\u7A7A)")
@@ -1979,138 +2238,6 @@ function createConversationService({
   return {
     handleEditedPrivateMessage,
     handleEditedAdminMessage
-  };
-}
-
-// src/logger.js
-var REDACTED_KEYS = /* @__PURE__ */ new Set([
-  "bot_token",
-  "turnstile_secret_key",
-  "webhook_secret",
-  "bottoken",
-  "turnstiletoken",
-  "webhooksecret",
-  "verifycode",
-  "verifyid",
-  "text",
-  "caption",
-  // 通用凭据/敏感字段（精确键名匹配，防新增日志误带）
-  "token",
-  "secret",
-  "phone",
-  "password",
-  "passcode",
-  "auth_key",
-  "api_hash",
-  "access_hash",
-  "session_key",
-  "private_key"
-]);
-function redactValue(key, value, seen) {
-  if (REDACTED_KEYS.has(String(key).toLowerCase())) return "[REDACTED]";
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue("", item, seen));
-  }
-  if (value && typeof value === "object") {
-    if (seen.has(value)) return "[Circular]";
-    seen.add(value);
-    const redacted = Object.fromEntries(
-      Object.entries(value).map(([childKey, childValue]) => [
-        childKey,
-        redactValue(childKey, childValue, seen)
-      ])
-    );
-    seen.delete(value);
-    return redacted;
-  }
-  return value;
-}
-function redactLogData(data = {}) {
-  return redactValue("", data, /* @__PURE__ */ new WeakSet());
-}
-function safeStringify(value) {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    try {
-      return String(value);
-    } catch {
-      return "[Unserializable]";
-    }
-  }
-}
-function errorMessage(value) {
-  if (value instanceof Error) return value.message;
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (value !== null && typeof value === "object") {
-    const message = value.message;
-    if (typeof message === "string") return message;
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return "[Unserializable Error]";
-    }
-  }
-  if (value === void 0 || value === null) return "unknown";
-  return String(value);
-}
-var LOG_MAX_BYTES = 32 * 1024;
-var LOG_TRUNCATED_SUFFIX = "\u2026[truncated]";
-function capLogLine(output) {
-  if (output.length * 3 <= LOG_MAX_BYTES) return output;
-  const encoder = new TextEncoder();
-  if (encoder.encode(output).byteLength <= LOG_MAX_BYTES) return output;
-  const budget = LOG_MAX_BYTES - encoder.encode(LOG_TRUNCATED_SUFFIX).byteLength;
-  let bytes = 0;
-  let end = 0;
-  for (const char of output) {
-    const charBytes = encoder.encode(char).byteLength;
-    if (bytes + charBytes > budget) break;
-    bytes += charBytes;
-    end += char.length;
-  }
-  return `${output.slice(0, end)}${LOG_TRUNCATED_SUFFIX}`;
-}
-function createLogger(baseContext = {}, sink = console, options = {}) {
-  const { onError } = options;
-  function emit(level, action, data = {}) {
-    const method = level.toLowerCase();
-    const log = redactLogData({
-      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-      level,
-      action,
-      ...baseContext,
-      ...data
-    });
-    const output = capLogLine(safeStringify(log));
-    try {
-      const target = typeof sink?.[method] === "function" ? sink[method] : sink?.log;
-      if (typeof target === "function") target.call(sink, output);
-    } catch {
-    }
-  }
-  return {
-    info(action, data = {}) {
-      emit("INFO", action, data);
-    },
-    warn(action, data = {}) {
-      emit("WARN", action, data);
-    },
-    error(action, error, data = {}) {
-      emit("ERROR", action, {
-        error: errorMessage(error),
-        stack: error instanceof Error ? error.stack : void 0,
-        ...data
-      });
-      try {
-        onError?.(action, error, data);
-      } catch {
-      }
-    },
-    debug(action, data = {}) {
-      emit("DEBUG", action, data);
-    }
   };
 }
 
@@ -2156,11 +2283,11 @@ function classifyTelegramError({ status, description = "", retryAfter }) {
   }
   return { category: "invalid_request", retryable: false };
 }
-function resolveApiBase(apiBase, logger) {
+function resolveApiBase(apiBase, logger2) {
   if (!apiBase || API_BASE_WHITELIST.has(apiBase)) {
     return apiBase || DEFAULT_API_BASE;
   }
-  logger?.warn?.("api_base_rejected", { attemptedBase: apiBase });
+  logger2?.warn?.("api_base_rejected", { attemptedBase: apiBase });
   return DEFAULT_API_BASE;
 }
 function retryDelay(attempt, random) {
@@ -2176,11 +2303,11 @@ function createTelegramClient({
   random = Math.random,
   timeoutMs = 8e3,
   maxTotalMs = 2e4,
-  logger
+  logger: logger2
 } = {}) {
-  const base = resolveApiBase(apiBase, logger);
+  const base = resolveApiBase(apiBase, logger2);
   return {
-    async call(method, body) {
+    async call(method, body, { retryAmbiguous = true } = {}) {
       const startedAt = Date.now();
       let attempt = 0;
       while (attempt < 3) {
@@ -2200,16 +2327,16 @@ function createTelegramClient({
           } catch (cause) {
             const error2 = new TelegramApiError("Invalid Telegram API response", {
               category: "parse_error",
-              retryable: true,
+              retryable: retryAmbiguous,
               status: response.status,
               method,
               attempts: attempt,
               cause
             });
-            if (attempt >= 2) throw error2;
+            if (!retryAmbiguous || attempt >= 2) throw error2;
             const delay2 = retryDelay(attempt, random);
             if (Date.now() - startedAt + delay2 > maxTotalMs) throw error2;
-            logger?.warn?.("telegram_api_retry", {
+            logger2?.warn?.("telegram_api_retry", {
               method,
               category: "parse_error",
               attempt,
@@ -2230,6 +2357,7 @@ function createTelegramClient({
             result.description || `Telegram API ${status}`,
             {
               ...classification,
+              retryable: classification.retryable && (retryAmbiguous || status === 429),
               status,
               method,
               attempts: attempt,
@@ -2237,10 +2365,10 @@ function createTelegramClient({
             }
           );
           const maxAttempts = classification.category === "rate_limited" ? 2 : 3;
-          if (!classification.retryable || attempt >= maxAttempts) throw error;
+          if (!error.retryable || attempt >= maxAttempts) throw error;
           const delay = classification.category === "rate_limited" ? retryAfter * 1e3 : retryDelay(attempt, random);
           if (Date.now() - startedAt + delay > maxTotalMs) throw error;
-          logger?.warn?.("telegram_api_retry", {
+          logger2?.warn?.("telegram_api_retry", {
             method,
             category: classification.category,
             attempt,
@@ -2254,16 +2382,16 @@ function createTelegramClient({
             category === "timeout" ? "Request timeout" : String(caught?.message || caught),
             {
               category,
-              retryable: true,
+              retryable: retryAmbiguous,
               status: 0,
               method,
               attempts: attempt
             }
           );
-          if (attempt >= 3) throw error;
+          if (!retryAmbiguous || attempt >= 3) throw error;
           const delay = retryDelay(attempt, random);
           if (Date.now() - startedAt + delay > maxTotalMs) throw error;
-          logger?.warn?.("telegram_api_retry", { method, category, attempt, delay });
+          logger2?.warn?.("telegram_api_retry", { method, category, attempt, delay });
           await sleep(delay);
         } finally {
           clearTimeout(timeoutId);
@@ -2328,6 +2456,12 @@ function createEphemeralStore(kv) {
     async setAdminCache(userId, isAdmin, ttl) {
       await kv.put(`admin:${userId}`, isAdmin ? "1" : "0", { expirationTtl: ttl });
     },
+    async getUserRestriction(userId, kind) {
+      return Boolean(await kv.get(`${kind}:${userId}`));
+    },
+    async clearUserRestriction(userId, kind) {
+      await kv.delete(`${kind}:${userId}`);
+    },
     async getAdminState(userId) {
       return kv.get(`admin_state:${userId}`, { type: "json" });
     },
@@ -2360,7 +2494,7 @@ var BLOCKED_WORDS = [
   // ↑ 在此添加更多屏蔽词，每行一个，用引号包裹、逗号结尾
 ];
 var blockedWordsCache = { data: null, ts: 0, ttl: 6e4 };
-async function getBlockedWords(env, forceRefresh = false, logger = null) {
+async function getBlockedWords(env, forceRefresh = false, logger2 = null) {
   const now = Date.now();
   if (!forceRefresh && blockedWordsCache.data && now - blockedWordsCache.ts < blockedWordsCache.ttl) {
     return blockedWordsCache.data;
@@ -2375,7 +2509,7 @@ async function getBlockedWords(env, forceRefresh = false, logger = null) {
       }
     }
   } catch (e) {
-    logger?.warn?.("blocked_words_kv_parse_error", { error: e.message });
+    logger2?.warn?.("blocked_words_kv_parse_error", { error: e.message });
   }
   const merged = [.../* @__PURE__ */ new Set([...BLOCKED_WORDS, ...kvWords])];
   blockedWordsCache.data = merged;
@@ -2396,6 +2530,100 @@ function invalidateBlockedWordsCache() {
   blockedWordsCache.data = null;
 }
 
+// src/topic-binding.js
+var LEGACY_SCAN_LIMIT = 200;
+var LEGACY_MISS_TTL_MS = 5 * 60 * 1e3;
+var LEGACY_MISS_LIMIT = 1e3;
+function createTopicBinding({ safeGetJSON: safeGetJSON2, logger: logger2 }) {
+  const legacyMisses = /* @__PURE__ */ new WeakMap();
+  async function read(env, userId) {
+    const storage = createD1Storage(env.TG_BOT_DB);
+    let [user, legacy] = await Promise.all([
+      storage.getUser(userId),
+      safeGetJSON2(env, `user:${userId}`, null)
+    ]);
+    if (!user?.topicId && !user?.topicState && legacy?.thread_id) {
+      if (!user) await storage.ensureUser({ userId });
+      user = await storage.adoptLegacyTopic(userId, legacy.thread_id, Boolean(legacy.closed));
+    }
+    if (!user?.topicId) return null;
+    const matchesLegacy = String(legacy?.thread_id) === user.topicId;
+    return {
+      thread_id: Number(user.topicId),
+      title: matchesLegacy ? legacy.title : null,
+      closed: user.topicState === "closed" || user.topicState === null && (user.status === "closed" || matchesLegacy && Boolean(legacy.closed))
+    };
+  }
+  async function resolveUser(env, topicId) {
+    const storage = createD1Storage(env.TG_BOT_DB);
+    const user = await storage.findUserByTopic(topicId);
+    if (user) return Number(user.userId);
+    const mapped = await env.TOPIC_MAP.get(`thread:${topicId}`);
+    if (mapped && Number((await read(env, mapped))?.thread_id) === Number(topicId)) return Number(mapped);
+    let misses = legacyMisses.get(env.TOPIC_MAP);
+    if (!misses) {
+      misses = /* @__PURE__ */ new Map();
+      legacyMisses.set(env.TOPIC_MAP, misses);
+    }
+    const key = String(topicId);
+    const now = Date.now();
+    if ((misses.get(key) ?? 0) > now) return null;
+    const { keys = [] } = await env.TOPIC_MAP.list({ prefix: "user:", limit: LEGACY_SCAN_LIMIT });
+    for (let index = 0; index < keys.length; index += 20) {
+      const candidates = await Promise.all(keys.slice(index, index + 20).map(async ({ name }) => {
+        const legacy = await safeGetJSON2(env, name, null);
+        return Number(legacy?.thread_id) === Number(topicId) ? name.slice(5) : null;
+      }));
+      for (const userId of candidates.filter(Boolean)) {
+        if (Number((await read(env, userId))?.thread_id) === Number(topicId)) return Number(userId);
+      }
+    }
+    misses.delete(key);
+    misses.set(key, now + LEGACY_MISS_TTL_MS);
+    if (misses.size > LEGACY_MISS_LIMIT) misses.delete(misses.keys().next().value);
+    return null;
+  }
+  async function cache(env, userId, record) {
+    try {
+      await env.TOPIC_MAP.put(`user:${userId}`, JSON.stringify(record));
+      await env.TOPIC_MAP.put(`thread:${record.thread_id}`, String(userId));
+    } catch (error) {
+      logger2.warn("topic_cache_update_failed", { userId, topicId: record.thread_id, error: error?.message });
+    }
+  }
+  async function setClosed(env, userId, topicId, closed) {
+    const record = await read(env, userId);
+    if (record?.thread_id !== Number(topicId)) return false;
+    const updated = await createD1Storage(env.TG_BOT_DB).setTopicClosed(userId, topicId, closed);
+    if (updated) await cache(env, userId, { ...record, closed });
+    return updated;
+  }
+  async function* listForCleanup(env, limit) {
+    const storage = createD1Storage(env.TG_BOT_DB);
+    let after = "";
+    while (true) {
+      const ids = await storage.listBoundTopicUsers(after, limit);
+      if (!ids.length) break;
+      yield ids;
+      after = ids.at(-1);
+      if (ids.length < limit) break;
+    }
+    let cursor;
+    do {
+      const page = await env.TOPIC_MAP.list({ prefix: "user:", limit: Math.min(limit, 30), cursor });
+      const ids = (page.keys || []).map(({ name }) => name.slice(5));
+      const users = await storage.getUsersByIds(ids);
+      const legacyIds = ids.filter((userId) => {
+        const user = users.get(userId);
+        return !user?.topicId && !user?.topicState;
+      });
+      if (legacyIds.length) yield legacyIds;
+      cursor = page.list_complete ? void 0 : page.cursor;
+    } while (cursor);
+  }
+  return { read, resolveUser, cache, setClosed, listForCleanup };
+}
+
 // src/admin-actions.js
 function createAdminActions(deps) {
   const {
@@ -2414,7 +2642,7 @@ function createAdminActions(deps) {
     bumpDailyStat: bumpDailyStat2,
     probeForumThread: probeForumThread2,
     config,
-    logger
+    logger: logger2
   } = deps;
   const readSafely = (work, fallback) => Promise.resolve().then(work).catch(() => fallback);
   const HOURLY_NOTICE_TTL_SECONDS2 = 3600;
@@ -2491,14 +2719,7 @@ function createAdminActions(deps) {
     });
   }
   async function unmute(env, threadId, userId) {
-    await env.TOPIC_MAP.delete(`muted:${userId}`);
-    await env.TOPIC_MAP.delete(noticeKey.mute(userId));
-    if (env.TG_BOT_DB) {
-      try {
-        await createD1Storage2(env.TG_BOT_DB).updateUserState(userId, { isMuted: false });
-      } catch {
-      }
-    }
+    if (!await clearRestriction(env, threadId, userId, "muted", noticeKey.mute(userId))) return;
     await tgCall2(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -2573,7 +2794,7 @@ function createAdminActions(deps) {
     kvWords.push(word);
     await env.TOPIC_MAP.put("blocked_words_kv", JSON.stringify(kvWords));
     invalidateBlockedWordsCache();
-    logger.info("blocked_word_added", { word, by: senderId });
+    logger2.info("blocked_word_added", { word, by: senderId });
     await tgCall2(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -2615,7 +2836,7 @@ function createAdminActions(deps) {
     }
     await env.TOPIC_MAP.put("blocked_words_kv", JSON.stringify(kvWords));
     invalidateBlockedWordsCache();
-    logger.info("blocked_word_removed", { word, by: senderId });
+    logger2.info("blocked_word_removed", { word, by: senderId });
     await tgCall2(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -2624,7 +2845,7 @@ function createAdminActions(deps) {
     });
   }
   async function listWords(env, threadId) {
-    const allWords = await getBlockedWords(env, true, logger);
+    const allWords = await getBlockedWords(env, true, logger2);
     const kvWords = await readKvBlockedWords(env);
     const hardcoded = BLOCKED_WORDS;
     const dynamic = kvWords.filter((w) => !BLOCKED_WORDS.map((h) => h.toLowerCase()).includes(w.toLowerCase()));
@@ -2653,62 +2874,25 @@ function createAdminActions(deps) {
       parse_mode: "HTML"
     });
   }
-  async function close(env, threadId, userId) {
-    const key = `user:${userId}`;
-    let rec = await safeGetJSON2(env, key, null);
-    if (!rec) {
-      rec = { thread_id: threadId, closed: true };
-    } else {
-      rec.closed = true;
-      if (!rec.thread_id) rec.thread_id = threadId;
-    }
-    await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-    if (env.TG_BOT_DB) {
-      try {
-        await createD1Storage2(env.TG_BOT_DB).updateUserState(userId, { status: "closed" });
-      } catch (e) {
-        logger.warn("close_d1_update_failed", { userId, error: e?.message });
-      }
-    }
-    await tgCall2(env, "closeForumTopic", {
+  const topicBinding2 = createTopicBinding({ safeGetJSON: safeGetJSON2, logger: logger2 });
+  async function changeTopicStatus(env, threadId, userId, closed) {
+    const record = await topicBinding2.read(env, userId);
+    if (record?.thread_id !== Number(threadId)) return;
+    const result = await tgCall2(env, closed ? "closeForumTopic" : "reopenForumTopic", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId
     });
+    if (!result.ok) return;
+    if (!await topicBinding2.setClosed(env, userId, threadId, closed)) return;
     await tgCall2(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
-      text: ADMIN_COPY.conversationClosedInGroup,
+      text: closed ? ADMIN_COPY.conversationClosedInGroup : ADMIN_COPY.conversationOpenedInGroup,
       parse_mode: "HTML"
     });
   }
-  async function open(env, threadId, userId) {
-    const key = `user:${userId}`;
-    let rec = await safeGetJSON2(env, key, null);
-    if (!rec) {
-      rec = { thread_id: threadId, closed: false };
-    } else {
-      rec.closed = false;
-      if (!rec.thread_id) rec.thread_id = threadId;
-    }
-    await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-    if (env.TG_BOT_DB) {
-      try {
-        await createD1Storage2(env.TG_BOT_DB).updateUserState(userId, { status: "active" });
-      } catch (e) {
-        logger.warn("open_d1_update_failed", { userId, error: e?.message });
-      }
-    }
-    await tgCall2(env, "reopenForumTopic", {
-      chat_id: env.SUPERGROUP_ID,
-      message_thread_id: threadId
-    });
-    await tgCall2(env, "sendMessage", {
-      chat_id: env.SUPERGROUP_ID,
-      message_thread_id: threadId,
-      text: ADMIN_COPY.conversationOpenedInGroup,
-      parse_mode: "HTML"
-    });
-  }
+  const close = (env, threadId, userId) => changeTopicStatus(env, threadId, userId, true);
+  const open = (env, threadId, userId) => changeTopicStatus(env, threadId, userId, false);
   async function reset(env, threadId, userId) {
     await setPersistentTrust2(env, userId, "normal");
     await tgCall2(env, "sendMessage", {
@@ -2734,7 +2918,7 @@ function createAdminActions(deps) {
       try {
         await createD1Storage2(env.TG_BOT_DB).updateUserState(userId, { status: "banned" });
       } catch (e) {
-        logger.warn("ban_d1_update_failed", { userId, error: e?.message });
+        logger2.warn("ban_d1_update_failed", { userId, error: e?.message });
       }
     }
     await bumpDailyStat2(env, "bans", 1);
@@ -2749,7 +2933,7 @@ function createAdminActions(deps) {
       text: USER_COPY.banUserNotify
     });
     if (!notify?.ok) {
-      logger.warn("ban_user_notify_failed", {
+      logger2.warn("ban_user_notify_failed", {
         userId,
         description: notify?.description
       });
@@ -2763,16 +2947,33 @@ function createAdminActions(deps) {
       await env.TOPIC_MAP.put(noticeKey.ban(userId), "1", { expirationTtl: HOURLY_NOTICE_TTL_SECONDS2 });
     }
   }
-  async function unban(env, threadId, userId) {
-    await env.TOPIC_MAP.delete(`banned:${userId}`);
-    await env.TOPIC_MAP.delete(noticeKey.ban(userId));
-    if (env.TG_BOT_DB) {
-      try {
-        await createD1Storage2(env.TG_BOT_DB).updateUserState(userId, { status: "active" });
-      } catch (e) {
-        logger.warn("unban_d1_update_failed", { userId, error: e?.message });
+  async function clearRestriction(env, threadId, userId, kind, notice) {
+    try {
+      if (env.TG_BOT_DB) {
+        const storage = createD1Storage2(env.TG_BOT_DB);
+        if (kind === "banned") {
+          const user = await storage.getUser(userId);
+          const status = user?.topicState === "closed" || user?.status === "closed" ? "closed" : "active";
+          await storage.updateUserState(userId, { status });
+        } else {
+          await storage.updateUserState(userId, { isMuted: false });
+        }
       }
+      await env.TOPIC_MAP.delete(`${kind}:${userId}`);
+      await env.TOPIC_MAP.delete(notice);
+      return true;
+    } catch (error) {
+      logger2.error("admin_restriction_clear_failed", error, { userId, kind });
+      await tgCall2(env, "sendMessage", {
+        chat_id: env.SUPERGROUP_ID,
+        message_thread_id: threadId,
+        text: ADMIN_COPY.actionFailed
+      });
+      return false;
     }
+  }
+  async function unban(env, threadId, userId) {
+    if (!await clearRestriction(env, threadId, userId, "banned", noticeKey.ban(userId))) return;
     await tgCall2(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -2784,7 +2985,7 @@ function createAdminActions(deps) {
       text: USER_COPY.unbanUserNotify
     });
     if (!notify?.ok) {
-      logger.warn("unban_user_notify_failed", {
+      logger2.warn("unban_user_notify_failed", {
         userId,
         description: notify?.description
       });
@@ -2809,7 +3010,7 @@ function createAdminActions(deps) {
           await env.TOPIC_MAP.put(userKey, JSON.stringify(userRec));
         }
       } catch (e) {
-        logger.warn("info_topic_title_repair_failed", { userId, error: e?.message });
+        logger2.warn("info_topic_title_repair_failed", { userId, error: e?.message });
       }
     }
     const displayName = escapeHtml2(formatUserName(from));
@@ -2882,73 +3083,42 @@ function createAdminActions(deps) {
     const cleanedUsers = [];
     let scannedCount = 0;
     try {
-      let cursor = void 0;
-      do {
-        const result = await env.TOPIC_MAP.list({ prefix: "user:", cursor });
-        const names = (result.keys || []).map((k) => k.name);
-        scannedCount += names.length;
-        for (let i = 0; i < names.length; i += config.CLEANUP_BATCH_SIZE) {
-          const batch = names.slice(i, i + config.CLEANUP_BATCH_SIZE);
-          const results = await Promise.allSettled(
-            batch.map(async (name) => {
-              const rec = await safeGetJSON2(env, name, null);
-              if (!rec || !rec.thread_id) return null;
-              const userId = name.slice(5);
-              const topicThreadId = rec.thread_id;
-              const probe = await probeForumThread2(env, topicThreadId, {
-                userId,
-                reason: "cleanup_check",
-                doubleCheckOnMissingThreadId: false
-              });
-              if (probe.status === "redirected" || probe.status === "missing") {
-                await env.TOPIC_MAP.delete(name);
-                await setPersistentTrust2(env, userId, "normal");
-                await env.TOPIC_MAP.delete(`thread:${topicThreadId}`);
-                return {
-                  userId,
-                  threadId: topicThreadId,
-                  title: rec.title || "\u672A\u77E5"
-                };
-              } else if (probe.status === "probe_invalid") {
-                logger.warn("cleanup_probe_invalid_message", {
-                  userId,
-                  threadId: topicThreadId,
-                  errorDescription: probe.description
-                });
-              } else if (probe.status === "unknown_error") {
-                logger.warn("cleanup_probe_failed_unknown", {
-                  userId,
-                  threadId: topicThreadId,
-                  errorDescription: probe.description
-                });
-              } else if (probe.status === "missing_thread_id") {
-                logger.warn("cleanup_probe_missing_thread_id", { userId, threadId: topicThreadId });
-              }
-              return null;
-            })
-          );
-          results.forEach((result2) => {
-            if (result2.status === "fulfilled" && result2.value) {
-              cleanedCount++;
-              cleanedUsers.push(result2.value);
-              logger.info("cleanup_user", {
-                userId: result2.value.userId,
-                threadId: result2.value.threadId
-              });
-            } else if (result2.status === "rejected") {
-              errorCount++;
-              logger.error("cleanup_batch_error", result2.reason);
-            }
+      const storage = createD1Storage2(env.TG_BOT_DB);
+      for await (const batch of topicBinding2.listForCleanup(env, config.CLEANUP_BATCH_SIZE)) {
+        if (scannedCount) await new Promise((resolve) => setTimeout(resolve, 600));
+        scannedCount += batch.length;
+        const results = await Promise.allSettled(batch.map(async (userId) => {
+          const rec = await topicBinding2.read(env, userId);
+          if (!rec) return null;
+          const threadId2 = rec.thread_id;
+          const probe = await probeForumThread2(env, threadId2, {
+            userId,
+            reason: "cleanup_check",
+            doubleCheckOnMissingThreadId: false
           });
-          if (i + config.CLEANUP_BATCH_SIZE < names.length) {
-            await new Promise((r) => setTimeout(r, 600));
+          if (!["redirected", "missing"].includes(probe.status)) {
+            if (probe.status !== "ok") {
+              logger2.warn("cleanup_probe_not_confirmed", { userId, threadId: threadId2, status: probe.status });
+            }
+            return null;
+          }
+          if (!await storage.clearTopic(userId, threadId2)) return null;
+          await setPersistentTrust2(env, userId, "normal");
+          await env.TOPIC_MAP.delete(`user:${userId}`);
+          await env.TOPIC_MAP.delete(`thread:${threadId2}`);
+          return { userId, threadId: threadId2, title: rec.title || "\u672A\u77E5" };
+        }));
+        for (const result of results) {
+          if (result.status === "fulfilled" && result.value) {
+            cleanedCount++;
+            cleanedUsers.push(result.value);
+            logger2.info("cleanup_user", { userId: result.value.userId, threadId: result.value.threadId });
+          } else if (result.status === "rejected") {
+            errorCount++;
+            logger2.error("cleanup_batch_error", result.reason);
           }
         }
-        cursor = result.list_complete ? void 0 : result.cursor;
-        if (cursor) {
-          await new Promise((r) => setTimeout(r, 200));
-        }
-      } while (cursor);
+      }
       const reportText = ADMIN_COPY.cleanupReport({
         scannedCount,
         cleanedCount,
@@ -2956,7 +3126,7 @@ function createAdminActions(deps) {
         cleanedUsers,
         maxDisplay: config.MAX_CLEANUP_DISPLAY
       });
-      logger.info("cleanup_completed", {
+      logger2.info("cleanup_completed", {
         cleanedCount,
         errorCount,
         totalUsers: scannedCount
@@ -2967,7 +3137,7 @@ function createAdminActions(deps) {
         parse_mode: "HTML"
       }, threadId));
     } catch (e) {
-      logger.error("cleanup_failed", e, { threadId });
+      logger2.error("cleanup_failed", e, { threadId });
       await tgCall2(env, "sendMessage", withMessageThreadId({
         chat_id: env.SUPERGROUP_ID,
         text: ADMIN_COPY.cleanupFailed(e?.message || String(e)),
@@ -3024,6 +3194,7 @@ ${question}
   systemError: "\u26A0\uFE0F \u7CFB\u7EDF\u7E41\u5FD9\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
   /** 验证通过后自动送达失败（用户需重发） */
   pendingSendFailed: "\u26A0\uFE0F \u81EA\u52A8\u9001\u8FBE\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u60A8\u7684\u6D88\u606F\u3002",
+  pendingDeliveryUnconfirmed: "\u26A0\uFE0F \u6682\u65F6\u65E0\u6CD5\u786E\u8BA4\u6D88\u606F\u662F\u5426\u9001\u8FBE\u3002",
   /** 编辑/私聊成功正文 */
   successBody: "\u2705 <b>\u9A8C\u8BC1\u6210\u529F</b>\n\n\u60A8\u73B0\u5728\u53EF\u4EE5\u6B63\u5E38\u5BF9\u8BDD\u4E86\u3002\u76F4\u63A5\u53D1\u6D88\u606F\u5373\u53EF\u8054\u7CFB\u7BA1\u7406\u5458\u3002",
   successBodyWithPending: "\u2705 <b>\u9A8C\u8BC1\u6210\u529F</b>\n\n\u6B63\u5728\u4E3A\u60A8\u9001\u8FBE\u521A\u624D\u7684\u6D88\u606F\uFF0C\u8BF7\u7A0D\u5019\u2026",
@@ -3040,7 +3211,6 @@ ${question}
 // src/verification.js
 var VERIFY_RATE_WINDOW_SECONDS = 300;
 var TURNSTILE_VERIFY_TIMEOUT_MS = 1e4;
-var FORWARDED_MARK_TTL_SECONDS = 3600;
 var LOCAL_QUESTIONS = [
   { "question": "\u51B0\u878D\u5316\u540E\u4F1A\u53D8\u6210\u4EC0\u4E48\uFF1F", "correct_answer": "\u6C34", "incorrect_answers": ["\u77F3\u5934", "\u6728\u5934", "\u706B"] },
   { "question": "\u6B63\u5E38\u4EBA\u6709\u51E0\u53EA\u773C\u775B\uFF1F", "correct_answer": "2", "incorrect_answers": ["1", "3", "4"] },
@@ -3078,13 +3248,13 @@ function createVerificationModule(deps) {
     ephemeralStore: ephemeralStore2,
     checkRateLimit: checkRateLimit2,
     bumpDailyStat: bumpDailyStat2,
-    resolveUserFromForTopic: resolveUserFromForTopic2,
-    forwardToTopic: forwardToTopic2,
+    enqueueVerificationReplay: enqueueVerificationReplay2,
+    runVerificationReplay: runVerificationReplay2,
     saveUserProfileSnapshot: saveUserProfileSnapshot2,
     shuffleArray: shuffleArray2,
     secureRandomInt: secureRandomInt2,
     secureRandomId: secureRandomId2,
-    logger
+    logger: logger2
   } = deps;
   async function verifyTurnstileToken(token, secretKey, remoteIp) {
     const formData = new URLSearchParams();
@@ -3106,10 +3276,10 @@ function createVerificationModule(deps) {
       return { success: result.success === true, error: result["error-codes"]?.join(", ") };
     } catch (e) {
       if (e?.name === "AbortError") {
-        logger.warn("turnstile_verify_timeout");
+        logger2.warn("turnstile_verify_timeout");
         return { success: false, error: "timeout" };
       }
-      logger.error("turnstile_verify_error", e);
+      logger2.error("turnstile_verify_error", e);
       return { success: false, error: e.message };
     } finally {
       clearTimeout(timer);
@@ -3119,9 +3289,9 @@ function createVerificationModule(deps) {
     if (from) await saveUserProfileSnapshot2(env, userId, from);
     const writtenKeys = [];
     try {
-      await _sendVerificationChallengeInner(userId, env, pendingMsgId, writtenKeys);
+      return await _sendVerificationChallengeInner(userId, env, pendingMsgId, writtenKeys);
     } catch (e) {
-      logger.error("verification_challenge_failed", e, { userId });
+      logger2.error("verification_challenge_failed", e, { userId });
       for (const key of writtenKeys) {
         try {
           await env.TOPIC_MAP.delete(key);
@@ -3156,8 +3326,8 @@ function createVerificationModule(deps) {
             await env.TOPIC_MAP.put(chalKey, JSON.stringify(state), { expirationTtl: config.VERIFY_EXPIRE_SECONDS });
           }
         }
-        logger.debug("verification_duplicate_skipped", { userId, verifyId: existingChallenge, hasPending: !!pendingMsgId });
-        return;
+        logger2.debug("verification_duplicate_skipped", { userId, verifyId: existingChallenge, hasPending: !!pendingMsgId });
+        return true;
       }
     }
     const verifyLimit = await checkRateLimit2(userId, env, "verify", config.RATE_LIMIT_VERIFY, VERIFY_RATE_WINDOW_SECONDS);
@@ -3166,7 +3336,7 @@ function createVerificationModule(deps) {
         chat_id: userId,
         text: VERIFY_COPY.verifyRateLimited(VERIFY_RATE_WINDOW_SECONDS / 60)
       });
-      return;
+      return false;
     }
     const hasTurnstile = !!(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY && env.VERIFICATION_PAGE_URL);
     if (hasTurnstile) {
@@ -3174,6 +3344,7 @@ function createVerificationModule(deps) {
     } else {
       await sendLocalQuizChallenge(userId, env, pendingMsgId, writtenKeys);
     }
+    return true;
   }
   async function sendTurnstileChallenge(userId, env, pendingMsgId, writtenKeys) {
     const verifyCode = generateVerifyCode();
@@ -3200,7 +3371,7 @@ function createVerificationModule(deps) {
     }
     await env.TOPIC_MAP.put(`user_challenge:${userId}`, `turnstile:${verifyCode}`, { expirationTtl: config.TURNSTILE_VERIFY_TTL });
     writtenKeys.push(`user_challenge:${userId}`);
-    logger.info("turnstile_verification_sent", { userId, verifyCode });
+    logger2.info("turnstile_verification_sent", { userId, verifyCode });
     const verifyMsg = await tgCall2(env, "sendMessage", {
       chat_id: userId,
       text: VERIFY_COPY.turnstileChallenge,
@@ -3238,7 +3409,7 @@ function createVerificationModule(deps) {
     writtenKeys.push(`chal:${verifyId}`);
     await env.TOPIC_MAP.put(`user_challenge:${userId}`, verifyId, { expirationTtl: config.VERIFY_EXPIRE_SECONDS });
     writtenKeys.push(`user_challenge:${userId}`);
-    logger.info("verification_sent", {
+    logger2.info("verification_sent", {
       userId,
       verifyId,
       pendingCount: state.pending_ids.length
@@ -3301,25 +3472,25 @@ function createVerificationModule(deps) {
         return;
       }
       if (selectedIndex === state.answerIndex) {
-        await tgCall2(env, "answerCallbackQuery", {
-          callback_query_id: query.id,
-          text: VERIFY_COPY.successToast
-        });
-        logger.info("verification_passed", {
-          userId,
-          verifyId,
-          // 只记索引不记选项文本：避免正确答案落入日志，收紧日志脱敏边界
-          selectedIndex
-        });
-        await bumpDailyStat2(env, "verifies", 1);
+        const pendingIds = state.pending_ids ?? (state.pending ? [state.pending] : []);
         await ephemeralStore2(env).setVerification(userId, {
           ttl: config.VERIFIED_EXPIRE_SECONDS,
           verifiedAt: Date.now()
         });
         await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+        const pending = await preparePendingMessages(userId, pendingIds, env);
         await env.TOPIC_MAP.delete(`chal:${verifyId}`);
         await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
-        const hasPending = Array.isArray(state.pending_ids) && state.pending_ids.length > 0 || !!state.pending;
+        await tgCall2(env, "answerCallbackQuery", {
+          callback_query_id: query.id,
+          text: VERIFY_COPY.successToast
+        });
+        logger2.info("verification_passed", {
+          userId,
+          verifyId
+        });
+        await bumpDailyStat2(env, "verifies", 1).catch((error) => logger2.warn("verification_stat_failed", { error: error?.message }));
+        const hasPending = pending.length > 0;
         await tgCall2(env, "editMessageText", {
           chat_id: userId,
           message_id: query.message.message_id,
@@ -3329,14 +3500,14 @@ function createVerificationModule(deps) {
           reply_markup: { inline_keyboard: [] }
         });
         if (hasPending) {
-          await forwardPendingMessages(state, userId, query, env, ctx);
+          const replay = forwardPendingMessages(userId, pending, env);
+          if (ctx?.waitUntil) ctx.waitUntil(replay.catch((error) => logger2.error("verification_replay_failed", error, { userId })));
+          else await replay;
         }
       } else {
-        logger.info("verification_failed", {
+        logger2.info("verification_failed", {
           userId,
-          verifyId,
-          selectedIndex,
-          correctIndex: state.answerIndex
+          verifyId
         });
         await tgCall2(env, "answerCallbackQuery", {
           callback_query_id: query.id,
@@ -3360,9 +3531,8 @@ function createVerificationModule(deps) {
         }
       }
     } catch (e) {
-      logger.error("callback_query_error", e, {
-        userId: query.from?.id,
-        callbackData: query.data
+      logger2.error("callback_query_error", e, {
+        userId: query.from?.id
       });
       await tgCall2(env, "answerCallbackQuery", {
         callback_query_id: query.id,
@@ -3371,208 +3541,288 @@ function createVerificationModule(deps) {
       });
     }
   }
-  async function forwardPendingMessageIds(userId, pendingIds, env, ctx, { from = null } = {}) {
-    const limited = (Array.isArray(pendingIds) ? pendingIds : []).filter(Boolean).slice(-config.PENDING_MAX_MESSAGES);
-    const CONCURRENT_FORWARDS = 3;
+  async function preparePendingMessages(userId, pendingIds, env) {
+    const limited = [...new Set((Array.isArray(pendingIds) ? pendingIds : []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))].slice(-config.PENDING_MAX_MESSAGES).sort((left, right) => left - right);
+    const prepared = [];
+    for (const pendingId of limited) {
+      if (await env.TOPIC_MAP.get(`forwarded:${userId}:${pendingId}`)) continue;
+      const key = await enqueueVerificationReplay2(env, userId, pendingId);
+      if (key) prepared.push(key);
+    }
+    return prepared;
+  }
+  async function forwardPendingMessages(userId, pending, env) {
     let forwardedCount = 0;
-    let skippedCount = 0;
-    for (let i = 0; i < limited.length; i += CONCURRENT_FORWARDS) {
-      const batch = limited.slice(i, i + CONCURRENT_FORWARDS);
-      const results = await Promise.allSettled(batch.map(async (pendingId) => {
-        const forwardedKey = `forwarded:${userId}:${pendingId}`;
-        const alreadyForwarded = await env.TOPIC_MAP.get(forwardedKey);
-        if (alreadyForwarded) {
-          logger.info("message_forward_duplicate_skipped", { userId, messageId: pendingId });
-          return { forwarded: false, reason: "already_forwarded" };
-        }
-        const topicFrom = await resolveUserFromForTopic2(env, userId, from);
-        const fakeMsg = {
-          message_id: pendingId,
-          chat: { id: Number(userId), type: "private" },
-          from: topicFrom
-        };
-        await forwardToTopic2(fakeMsg, userId, `user:${userId}`, env, ctx);
-        await env.TOPIC_MAP.put(forwardedKey, "1", { expirationTtl: FORWARDED_MARK_TTL_SECONDS });
-        return { forwarded: true };
-      }));
-      for (const r of results) {
-        if (r.status === "fulfilled" && r.value?.forwarded) {
-          forwardedCount++;
-        } else if (r.status === "fulfilled") {
-          skippedCount++;
-        } else if (r.status === "rejected") {
-          logger.warn("pending_forward_item_failed", { userId, error: r.reason?.message });
-        }
+    let failedCount = 0;
+    let unknownCount = 0;
+    for (const key of pending) {
+      try {
+        const result = await runVerificationReplay2(env, key);
+        if (result.status === "delivered" && !result.duplicate) forwardedCount++;
+        if (result.status === "failed") failedCount++;
+        if (result.status === "unknown") unknownCount++;
+      } catch (error) {
+        logger2.error("pending_message_forward_failed", error, { userId });
+        unknownCount++;
       }
     }
-    if (forwardedCount > 0) {
+    if (forwardedCount) {
       await tgCall2(env, "sendMessage", {
         chat_id: Number(userId),
         text: USER_COPY.pendingDelivered(forwardedCount),
         parse_mode: "HTML"
       });
     }
-    return { forwardedCount, skippedCount };
-  }
-  async function forwardPendingMessages(state, userId, query, env, ctx) {
-    try {
-      let pendingIds = [];
-      if (Array.isArray(state.pending_ids)) {
-        pendingIds = state.pending_ids.slice();
-      } else if (state.pending) {
-        pendingIds = [state.pending];
-      }
-      await forwardPendingMessageIds(userId, pendingIds, env, ctx, { from: query?.from });
-    } catch (e) {
-      logger.error("pending_message_forward_failed", e, { userId });
-      await tgCall2(env, "sendMessage", {
-        chat_id: userId,
-        text: VERIFY_COPY.pendingSendFailed
-      });
+    if (failedCount) {
+      await tgCall2(env, "sendMessage", { chat_id: Number(userId), text: VERIFY_COPY.pendingSendFailed });
+    }
+    if (unknownCount) {
+      await tgCall2(env, "sendMessage", { chat_id: Number(userId), text: VERIFY_COPY.pendingDeliveryUnconfirmed });
     }
   }
   return {
     verifyTurnstileToken,
     sendVerificationChallenge,
     handleCallbackQuery,
-    forwardPendingMessageIds
+    preparePendingMessages,
+    forwardPendingMessages
   };
 }
 
-// src/media-group.js
-function createMediaGroupModule(deps) {
-  const {
-    config,
-    tgCall: tgCall2,
-    safeGetJSON: safeGetJSON2,
-    logger
-  } = deps;
-  async function handleMediaGroup(msg, env, ctx, { direction, targetChat, threadId }) {
-    const groupId = msg.media_group_id;
-    const key = `mg:${direction}:${groupId}`;
-    const item = extractMedia(msg);
-    if (!item) {
-      await tgCall2(env, "copyMessage", withMessageThreadId({
-        chat_id: targetChat,
-        from_chat_id: msg.chat.id,
-        message_id: msg.message_id
-      }, threadId));
-      return;
-    }
-    let rec = await safeGetJSON2(env, key, null);
-    if (!rec) rec = { direction, targetChat, threadId: threadId === null ? void 0 : threadId, items: [], last_ts: Date.now() };
-    rec.items.push({ ...item, msg_id: msg.message_id });
-    rec.last_ts = Date.now();
-    await env.TOPIC_MAP.put(key, JSON.stringify(rec), { expirationTtl: config.MEDIA_GROUP_EXPIRE_SECONDS });
-    ctx.waitUntil(delaySend(env, key, rec.last_ts));
-  }
-  function extractMedia(msg) {
-    if (msg.photo && msg.photo.length > 0) {
-      const highestResolution = msg.photo[msg.photo.length - 1];
-      return {
-        type: "photo",
-        id: highestResolution.file_id,
-        cap: msg.caption || ""
-      };
-    }
-    if (msg.video) {
-      return {
-        type: "video",
-        id: msg.video.file_id,
-        cap: msg.caption || ""
-      };
-    }
-    if (msg.document) {
-      return {
-        type: "document",
-        id: msg.document.file_id,
-        cap: msg.caption || ""
-      };
-    }
-    if (msg.audio) {
-      return {
-        type: "audio",
-        id: msg.audio.file_id,
-        cap: msg.caption || ""
-      };
-    }
-    if (msg.animation) {
-      return {
-        type: "animation",
-        id: msg.animation.file_id,
-        cap: msg.caption || ""
-      };
-    }
-    return null;
-  }
-  async function flushExpiredMediaGroups(env, now) {
-    try {
-      const result = await env.TOPIC_MAP.list({ prefix: "mg:", limit: 100 });
-      let deletedCount = 0;
-      for (const { name } of result.keys || []) {
-        const rec = await safeGetJSON2(env, name, null);
-        if (rec && rec.last_ts && now - rec.last_ts > config.MEDIA_GROUP_EXPIRE_SECONDS * 1e3) {
-          await env.TOPIC_MAP.delete(name);
-          deletedCount++;
-        }
-      }
-      if (deletedCount > 0) {
-        logger.info("media_groups_cleaned", { deletedCount });
-      }
-    } catch (e) {
-      logger.error("media_group_cleanup_failed", e);
-    }
-  }
-  async function delaySend(env, key, ts) {
-    await new Promise((r) => setTimeout(r, config.MEDIA_GROUP_DELAY_MS));
-    const rec = await safeGetJSON2(env, key, null);
-    if (rec && rec.last_ts === ts) {
-      if (!rec.items || rec.items.length === 0) {
-        logger.warn("media_group_empty", { key });
-        await env.TOPIC_MAP.delete(key);
-        return;
-      }
-      const media = [];
-      let captionAssigned = false;
-      for (const it of rec.items) {
-        if (!it.type || !it.id) {
-          logger.warn("media_group_invalid_item", { key, item: it });
-          continue;
-        }
-        const caption = !captionAssigned ? (it.cap || "").substring(0, 1024) : "";
-        if (caption) captionAssigned = true;
-        media.push({ type: it.type, media: it.id, caption });
-      }
-      if (media.length > 0) {
-        try {
-          const result = await tgCall2(env, "sendMediaGroup", withMessageThreadId({
-            chat_id: rec.targetChat,
-            media
-          }, rec.threadId));
-          if (!result.ok) {
-            logger.error("media_group_send_failed", result.description, {
-              key,
-              mediaCount: media.length
-            });
-          } else {
-            logger.info("media_group_sent", {
-              key,
-              mediaCount: media.length,
-              targetChat: rec.targetChat
-            });
-          }
-        } catch (e) {
-          logger.error("media_group_send_exception", e, { key });
-        }
-      }
-      await env.TOPIC_MAP.delete(key);
-    }
-  }
+// src/storage/delivery-store.js
+var CLAIM_MAX_AGE_MS = 5 * 60 * 1e3;
+var RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
+var MAX_ATTEMPTS = 3;
+function createDeliveryStore(db) {
   return {
-    handleMediaGroup,
-    extractMedia,
-    flushExpiredMediaGroups
+    async enqueue(key, kind, destination, itemId, item, dueAt, now) {
+      return db.prepare(`
+        INSERT INTO delivery_jobs
+          (job_key, kind, destination, pending, seen, due_at, pending_due_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (job_key) DO UPDATE SET
+          pending = json_patch(delivery_jobs.pending, excluded.pending),
+          seen = json_patch(delivery_jobs.seen, excluded.seen),
+          pending_due_at = MAX(delivery_jobs.pending_due_at, excluded.pending_due_at),
+          due_at = CASE WHEN delivery_jobs.inflight IS NULL
+            THEN MAX(delivery_jobs.pending_due_at, excluded.pending_due_at)
+            ELSE delivery_jobs.due_at END,
+          state = CASE WHEN delivery_jobs.state IN ('done', 'failed') THEN 'ready' ELSE delivery_jobs.state END,
+          updated_at = excluded.updated_at
+        WHERE NOT EXISTS (SELECT 1 FROM json_each(delivery_jobs.seen) WHERE key = ?)
+        RETURNING state
+      `).bind(
+        key,
+        kind,
+        JSON.stringify(destination),
+        JSON.stringify({ [itemId]: item }),
+        JSON.stringify({ [itemId]: true }),
+        dueAt,
+        dueAt,
+        now,
+        String(itemId)
+      ).first();
+    },
+    async recordFailure(key, destination, item, code, now) {
+      const items = JSON.stringify({ [item.id]: item });
+      await db.prepare(`
+        INSERT OR IGNORE INTO delivery_jobs
+          (job_key, kind, destination, pending, state, due_at, pending_due_at, updated_at, error_code, last_failed, seen)
+        VALUES (?, 'reference', ?, '{}', 'failed', ?, ?, ?, ?, ?, ?)
+      `).bind(key, JSON.stringify(destination), now, now, now, code, items, JSON.stringify({ [item.id]: true })).run();
+    },
+    async get(key) {
+      return db.prepare("SELECT * FROM delivery_jobs WHERE job_key = ?").bind(key).first();
+    },
+    async due(now, limit = 10) {
+      const { results } = await db.prepare(`
+        SELECT job_key FROM delivery_jobs
+        WHERE state = 'ready' AND due_at <= ?
+        ORDER BY due_at, job_key LIMIT ?
+      `).bind(now, limit).all();
+      return results.map((row) => row.job_key);
+    },
+    async claim(key, now) {
+      const row = await db.prepare(`
+        UPDATE delivery_jobs
+        SET inflight = COALESCE(inflight, pending),
+            pending = CASE WHEN inflight IS NULL THEN '{}' ELSE pending END,
+            pending_due_at = CASE WHEN inflight IS NULL THEN 0 ELSE pending_due_at END,
+            state = 'running', claimed_at = ?, updated_at = ?, attempts = attempts + 1
+        WHERE job_key = ? AND state = 'ready' AND due_at <= ?
+        RETURNING job_key, kind, destination, inflight, claimed_at, attempts
+      `).bind(now, now, key, now).first();
+      if (!row) return null;
+      return {
+        key: row.job_key,
+        kind: row.kind,
+        destination: JSON.parse(row.destination),
+        items: JSON.parse(row.inflight),
+        claimedAt: row.claimed_at,
+        attempts: row.attempts
+      };
+    },
+    async settle(job, result, now) {
+      if (result.status === "retryable" && job.attempts < MAX_ATTEMPTS) {
+        const retryAfter = Math.max(1, Number(result.retryAfter) || 5);
+        const update2 = await db.prepare(`
+          UPDATE delivery_jobs SET state = 'ready', error_code = ?, due_at = ?, updated_at = ?
+          WHERE job_key = ? AND state = 'running' AND claimed_at = ?
+        `).bind(result.code, now + retryAfter * 1e3, now, job.key, job.claimedAt).run();
+        return update2.meta?.changes ? "retry" : "skipped";
+      }
+      const terminal = result.status === "delivered" ? "done" : "failed";
+      const update = await db.prepare(`
+        UPDATE delivery_jobs
+        SET last_failed = CASE WHEN ? = 'failed' THEN inflight ELSE last_failed END,
+            error_code = CASE WHEN ? = 'failed' THEN ? WHEN last_failed IS NOT NULL THEN error_code END,
+            inflight = NULL, claimed_at = NULL, updated_at = ?, attempts = 0,
+            due_at = pending_due_at, state = CASE WHEN pending = '{}' THEN ? ELSE 'ready' END
+        WHERE job_key = ? AND state = 'running' AND claimed_at = ?
+      `).bind(terminal, terminal, result.code ?? null, now, terminal, job.key, job.claimedAt).run();
+      return update.meta?.changes ? terminal : "skipped";
+    },
+    async recoverInterrupted(now) {
+      await db.prepare(`
+        UPDATE delivery_jobs SET
+          last_failed = inflight, inflight = NULL, claimed_at = NULL, attempts = 0,
+          state = CASE WHEN pending = '{}' THEN 'failed' ELSE 'ready' END,
+          due_at = pending_due_at, error_code = 'delivery_interrupted', updated_at = ?
+        WHERE state = 'running' AND claimed_at < ?
+      `).bind(now, now - CLAIM_MAX_AGE_MS).run();
+    },
+    async cleanup(now) {
+      await db.prepare(`DELETE FROM delivery_jobs WHERE updated_at < ? AND state != 'running'`).bind(now - RETENTION_MS).run();
+    }
   };
+}
+
+// src/delivery-runner.js
+function createDeliveryRunner({ deliver, onFailure, logger: logger2 }) {
+  async function run(env, key, { reportFailure = true } = {}) {
+    const store = createDeliveryStore(env.TG_BOT_DB);
+    const job = await store.claim(key, Date.now());
+    if (!job) return;
+    let result;
+    try {
+      result = await deliver(env, job);
+    } catch (error) {
+      logger2.error("delivery_job_interrupted", error, { kind: job.kind });
+      result = { status: "unknown", code: "delivery_interrupted" };
+    }
+    const state = await store.settle(job, result, Date.now());
+    if (state === "skipped") return { status: "skipped" };
+    if (state === "failed") {
+      if (result.status === "retryable") result = { status: "failed", code: result.code };
+      logger2.warn("delivery_job_failed", { kind: job.kind, code: result.code, attempts: job.attempts });
+      if (reportFailure) await onFailure(env, job, result);
+    }
+    return state === "retry" ? { status: "queued" } : result;
+  }
+  async function drain(env) {
+    const store = createDeliveryStore(env.TG_BOT_DB);
+    await store.recoverInterrupted(Date.now());
+    const keys = await store.due(Date.now());
+    for (const key of keys) {
+      try {
+        await run(env, key);
+      } catch (error) {
+        logger2.error("delivery_job_processing_failed", error);
+      }
+    }
+  }
+  return { run, drain };
+}
+
+// src/message-delivery.js
+function deliveryFailure(response) {
+  const code = response.category || classifyTelegramError({
+    status: response.error_code,
+    description: response.description
+  }).category;
+  const status = code === "rate_limited" ? "retryable" : ["network", "timeout", "parse_error", "server_error"].includes(code) ? "unknown" : "failed";
+  return { status, code, retryAfter: response.parameters?.retry_after };
+}
+function createMessageDelivery({ tgCall: tgCall2, saveLink, logger: logger2 }) {
+  async function confirm(env, link) {
+    if (link.targetMessageId == null) return { status: "unknown", code: "missing_target_message_id" };
+    try {
+      await saveLink(env, link);
+      return { status: "delivered" };
+    } catch (error) {
+      logger2.error("message_link_save_failed", error, {
+        direction: link.direction,
+        targetMessageId: link.targetMessageId
+      });
+      return { status: "unknown", code: "link_write_failed" };
+    }
+  }
+  async function copy(env, link) {
+    const result = await tgCall2(env, "copyMessage", withMessageThreadId({
+      chat_id: link.targetChatId,
+      from_chat_id: link.message.chat.id,
+      message_id: link.message.message_id
+    }, link.direction === "user_to_admin" ? link.topicId : void 0));
+    if (!result.ok) return { ...deliveryFailure(result), response: result };
+    return confirm(env, { ...link, targetMessageId: result.result?.message_id });
+  }
+  return { confirm, copy };
+}
+function updateDeliveryResult(result) {
+  if (["failed", "unknown", "retryable"].includes(result?.status)) {
+    return { deliveryError: result.code };
+  }
+  return new Response("OK");
+}
+
+// src/media-group.js
+function createMediaGroupModule({ delayMs, tgCall: tgCall2, confirm, runJob, logger: logger2 }) {
+  async function handleMediaGroup(msg, env, ctx, destination) {
+    const key = ["album", destination.direction, msg.chat.id, msg.media_group_id, destination.topicId].join(":");
+    const now = Date.now();
+    const store = createDeliveryStore(env.TG_BOT_DB);
+    const accepted = await store.enqueue(key, "album", {
+      ...destination,
+      sourceChatId: msg.chat.id
+    }, msg.message_id, { id: msg.message_id, senderId: msg.from?.id }, now + delayMs, now);
+    if (!accepted) {
+      const previous = await store.get(key);
+      if (previous?.state === "failed") return { status: "failed", code: "album_batch_failed" };
+      return { status: "queued" };
+    }
+    ctx?.waitUntil((async () => {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      await runJob(env, key);
+    })().catch((error) => logger2.error("media_group_processing_failed", error)));
+    return { status: "queued" };
+  }
+  async function deliver(env, job) {
+    const { direction, targetChatId, topicId, sourceChatId, userId } = job.destination;
+    const ids = Object.values(job.items).map((item) => Number(item.id)).sort((a, b) => a - b);
+    const body = withMessageThreadId({
+      chat_id: targetChatId,
+      from_chat_id: sourceChatId,
+      message_ids: ids
+    }, direction === "user_to_admin" ? topicId : void 0);
+    const result = await tgCall2(env, "copyMessages", body);
+    if (!result.ok) return deliveryFailure(result);
+    if (!Array.isArray(result.result) || result.result.length !== ids.length) {
+      return { status: "unknown", code: "album_partial_delivery" };
+    }
+    for (const [index, id] of ids.entries()) {
+      const saved = await confirm(env, {
+        direction,
+        message: { chat: { id: sourceChatId }, message_id: id },
+        targetChatId,
+        targetMessageId: result.result[index]?.message_id,
+        topicId,
+        userId
+      });
+      if (saved.status !== "delivered") return saved;
+    }
+    return { status: "delivered" };
+  }
+  return { handleMediaGroup, deliver };
 }
 
 // src/spam.js
@@ -3582,7 +3832,7 @@ var SPAM_STATS_TTL_SECONDS = 30 * 24 * 3600;
 function createSpamModule(deps) {
   const {
     config,
-    logger,
+    logger: logger2,
     escapeHtml: escapeHtml2,
     adminCopy,
     safeGetJSON: safeGetJSON2,
@@ -3597,7 +3847,7 @@ function createSpamModule(deps) {
     const raw = (env.SPAM_KEYWORDS || "").toString().trim();
     spamKeywordsCache = parseSpamKeywords(raw);
     if (spamKeywordsCache.length > 0) {
-      logger.info("spam_keywords_loaded", { count: spamKeywordsCache.length });
+      logger2.info("spam_keywords_loaded", { count: spamKeywordsCache.length });
     }
     return spamKeywordsCache;
   }
@@ -3674,11 +3924,11 @@ function createSpamModule(deps) {
         await env.TOPIC_MAP.put(countKey, String(current + 1), { expirationTtl: SPAM_STATS_TTL_SECONDS });
       }));
     } catch (e) {
-      logger.warn("spam_stats_update_failed", { error: e.message });
+      logger2.warn("spam_stats_update_failed", { error: e.message });
     }
   }
   async function handleSpamMessage2(env, userId, msg, spamResult, threadId, ctx) {
-    logger.warn("spam_detected", {
+    logger2.warn("spam_detected", {
       userId,
       reasons: spamResult.reasons,
       details: spamResult.details
@@ -5458,7 +5708,6 @@ var CONFIG = {
   // 5分钟
   VERIFIED_EXPIRE_SECONDS: 2592e3,
   // 30天
-  MEDIA_GROUP_EXPIRE_SECONDS: 60,
   MEDIA_GROUP_DELAY_MS: 3e3,
   // 3秒（从2秒增加）
   PENDING_MAX_MESSAGES: 10,
@@ -5499,27 +5748,18 @@ var CONFIG = {
   // 管理告警节流：同类型 60 秒内最多一条
   WORD_MAX_LENGTH: 50,
   // /addword 单词长度上限，防 KV 词库被超长输入污染
-  MEDIA_GROUP_CLEANUP_PROBABILITY: 0.05,
-  // 过期媒体组扫描概率：键自带 60s TTL，孤儿键极少，无需每条消息全量扫 KV
   RETRY_COUNT_TTL_SECONDS: 3600
   // 话题健康重试计数有效期：超过即视为从未失败，避免历史失败永久生效
 };
-var GATEWAY_VERSION = "1.4.1";
+var GATEWAY_VERSION = "1.4.2";
 var TOPIC_TITLE_PLACEHOLDER = "User";
 var HOURLY_NOTICE_TTL_SECONDS = 3600;
 var threadHealthCache = /* @__PURE__ */ new Map();
 var topicCreateInFlight = /* @__PURE__ */ new Map();
 var adminStatusCache = /* @__PURE__ */ new Map();
-var threadNotFoundCache = /* @__PURE__ */ new Map();
-var threadMappingCache = /* @__PURE__ */ new Map();
-var THREAD_MAPPING_CACHE_TTL_MS = 10 * 60 * 1e3;
-var THREAD_MAPPING_CACHE_MAX_ENTRIES = 2e3;
 var ruleCache = /* @__PURE__ */ new WeakMap();
-var THREAD_NOT_FOUND_TTL_MS = 5 * 60 * 1e3;
-var THREAD_NOT_FOUND_MAX_ENTRIES = 1e3;
 var ADMIN_STATUS_MAX_ENTRIES = 1e3;
 var THREAD_HEALTH_MAX_ENTRIES = 1e3;
-var TOPIC_SCAN_MAX_PAGES = 20;
 var TOPIC_LOCK_RETRY_DELAYS_MS = [150, 225, 300];
 function setBoundedCache(cache, key, value, maxEntries) {
   cache.delete(key);
@@ -5588,6 +5828,7 @@ var adminActions = createAdminActions({
   config: CONFIG,
   logger: Logger
 });
+var topicBinding = createTopicBinding({ safeGetJSON, logger: Logger });
 var verificationModule = createVerificationModule({
   config: CONFIG,
   tgCall,
@@ -5595,18 +5836,25 @@ var verificationModule = createVerificationModule({
   ephemeralStore,
   checkRateLimit,
   bumpDailyStat,
-  resolveUserFromForTopic,
-  forwardToTopic,
+  enqueueVerificationReplay,
+  runVerificationReplay,
   saveUserProfileSnapshot,
   shuffleArray,
   secureRandomInt,
   secureRandomId,
   logger: Logger
 });
+var messageDelivery = createMessageDelivery({ tgCall, saveLink: saveMessageLink, logger: Logger });
 var mediaGroup = createMediaGroupModule({
-  config: CONFIG,
+  delayMs: CONFIG.MEDIA_GROUP_DELAY_MS,
   tgCall,
-  safeGetJSON,
+  confirm: messageDelivery.confirm,
+  runJob: (env, key) => deliveryRunner.run(env, key),
+  logger: Logger
+});
+var deliveryRunner = createDeliveryRunner({
+  deliver: deliverQueuedMessage,
+  onFailure: notifyQueuedDeliveryFailure,
   logger: Logger
 });
 var spamModule = createSpamModule({
@@ -5644,10 +5892,10 @@ var adminHandlers = createAdminCommandHandlers({
 function ephemeralStore(env) {
   return createEphemeralStore(env.TOPIC_MAP);
 }
-async function getVerificationState(env, userId) {
+async function getVerificationState(env, userId, knownUser) {
   const temporary = await ephemeralStore(env).getVerification(userId);
   if (temporary?.type === "temporary") return temporary;
-  const persistent = env.TG_BOT_DB ? await createD1Storage(env.TG_BOT_DB).getUser(userId) : null;
+  const persistent = knownUser === void 0 && env.TG_BOT_DB ? await createD1Storage(env.TG_BOT_DB).getUser(userId) : knownUser;
   if (persistent?.trustLevel === "trusted") return { type: "trusted" };
   if (temporary?.type === "legacy_trusted" && env.TG_BOT_DB) {
     await setPersistentTrust(env, userId, "trusted");
@@ -5664,10 +5912,10 @@ async function getStoredRules(env) {
   ruleCache.set(env.TG_BOT_DB, { ts: now, rules });
   return rules;
 }
-async function evaluateLegacyPolicy(env, message, user = {}) {
+async function evaluateLegacyPolicy(env, message, user = {}, knownUser) {
   const [blockedWords, verification, storedRules] = await Promise.all([
     getBlockedWords(env, false, Logger),
-    getVerificationState(env, user.userId ?? message.chat?.id),
+    getVerificationState(env, user.userId ?? message.chat?.id, knownUser),
     getStoredRules(env)
   ]);
   const rules = buildLegacyBlockedRules(blockedWords);
@@ -5686,7 +5934,8 @@ function createLegacyConversationService(env) {
   return createConversationService({
     storage: createD1Storage(env.TG_BOT_DB),
     telegram: { call: (method, body) => tgCall(env, method, body) },
-    policy: ({ message, user }) => evaluateLegacyPolicy(env, message, user)
+    policy: ({ message, user }) => evaluateLegacyPolicy(env, message, user),
+    authorizeAdminEdit: async (senderId) => !!senderId && (isConfiguredAdmin(env, senderId) || (await getGroupAdminStatus(env, senderId)).status === "authorized")
   });
 }
 var idAllowlistParseCache = /* @__PURE__ */ new Map();
@@ -5717,28 +5966,18 @@ function createLegacyAdminService(env) {
     ephemeralStore: ephemeralStore(env),
     telegram: { call: (method, body) => tgCall(env, method, body) },
     ownerIds: parseIdAllowlist(env.OWNER_IDS),
+    logger: Logger,
     onRulesChanged: () => ruleCache.delete(env.TG_BOT_DB)
   });
 }
 async function setPersistentTrust(env, userId, trustLevel) {
   if (!env.TG_BOT_DB) throw new Error("D1 'TG_BOT_DB' not bound");
   const d1Storage = createD1Storage(env.TG_BOT_DB);
-  const existing = await d1Storage.getUser(userId) || await readLegacyKvUser(env, userId) || { userId: String(userId) };
-  await d1Storage.upsertUser({ ...existing, userId: String(userId), trustLevel });
+  await d1Storage.ensureUser({ userId });
+  await d1Storage.updateUserState(userId, { trustLevel });
   await ephemeralStore(env).clearVerification(userId);
 }
-async function readLegacyKvUser(env, userId) {
-  const rec = await safeGetJSON(env, `user:${userId}`, null);
-  if (!rec || typeof rec !== "object") return null;
-  return {
-    userId: String(userId),
-    username: rec.username ?? null,
-    firstName: rec.first_name ?? null,
-    lastName: rec.last_name ?? null,
-    topicId: rec.thread_id == null ? null : String(rec.thread_id)
-  };
-}
-async function saveLegacyMessageLink(env, link) {
+async function saveMessageLink(env, link) {
   if (!env.TG_BOT_DB || link.targetMessageId == null) return;
   const contentSnapshot = snapshotMessage(link.message);
   await createD1Storage(env.TG_BOT_DB).saveMessageLink({
@@ -5886,14 +6125,14 @@ async function resolveUserFromForTopic(env, userId, from) {
     username: from?.username || ""
   };
 }
-async function getOrCreateUserTopicRec(from, key, env, userId) {
-  const existing = await safeGetJSON(env, key, null);
-  if (existing && existing.thread_id) return existing;
+async function getOrCreateUserTopicRec(from, env, userId) {
+  const existing = await topicBinding.read(env, userId);
+  if (existing?.thread_id) return existing;
   const inflight = topicCreateInFlight.get(String(userId));
   if (inflight) return await inflight;
   const p = (async () => {
-    const again = await safeGetJSON(env, key, null);
-    if (again && again.thread_id) return again;
+    const again = await topicBinding.read(env, userId);
+    if (again?.thread_id) return again;
     const resolvedFrom = await resolveUserFromForTopic(env, userId, from);
     await saveUserProfileSnapshot(env, userId, resolvedFrom);
     const storage = createD1Storage(env.TG_BOT_DB);
@@ -5919,19 +6158,15 @@ async function getOrCreateUserTopicRec(from, key, env, userId) {
       } catch {
       }
     }
-    if (user?.topicId) {
-      const rec = { thread_id: user.topicId, title: buildTopicTitle(resolvedFrom), closed: false };
-      await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-      await env.TOPIC_MAP.put(`thread:${user.topicId}`, String(userId));
-      return rec;
-    }
+    if (user?.topicId) return topicBinding.read(env, userId);
     const token = secureRandomId(20);
     const acquired = await storage.acquireTopicLock(userId, token, Date.now(), 3e4);
     if (acquired) {
       try {
-        const rec = await createTopic(resolvedFrom, key, env, userId);
+        const rec = await createTopic(resolvedFrom, env);
         const saved = await storage.setTopic(userId, rec.thread_id, token, Date.now());
         if (!saved) throw new Error("Topic \u9501\u6240\u6709\u6743\u5DF2\u4E22\u5931");
+        await topicBinding.cache(env, userId, rec);
         return rec;
       } finally {
         await storage.releaseTopicLock(userId, token, Date.now());
@@ -5939,13 +6174,8 @@ async function getOrCreateUserTopicRec(from, key, env, userId) {
     }
     for (const delay of TOPIC_LOCK_RETRY_DELAYS_MS) {
       await new Promise((resolve) => setTimeout(resolve, delay));
-      const refreshed = await storage.getUser(userId);
-      if (refreshed?.topicId) {
-        const rec = { thread_id: refreshed.topicId, title: buildTopicTitle(resolvedFrom), closed: false };
-        await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-        await env.TOPIC_MAP.put(`thread:${refreshed.topicId}`, String(userId));
-        return rec;
-      }
+      const refreshed = await topicBinding.read(env, userId);
+      if (refreshed) return refreshed;
     }
     throw Object.assign(new Error("Topic \u521B\u5EFA\u9501\u7E41\u5FD9"), {
       category: "topic_lock_busy",
@@ -6005,6 +6235,10 @@ async function probeForumThread(env, expectedThreadId, { userId, reason, doubleC
   return second;
 }
 async function resetUserVerificationAndRequireReverify(env, { userId, userKey, oldThreadId, pendingMsgId, reason }) {
+  if (oldThreadId != null) {
+    const cleared = await createD1Storage(env.TG_BOT_DB).clearTopic(userId, oldThreadId);
+    if (!cleared) return { status: "failed", code: "topic_binding_changed" };
+  }
   await setPersistentTrust(env, userId, "normal");
   await env.TOPIC_MAP.put(`needs_verify:${userId}`, "1", { expirationTtl: CONFIG.NEEDS_REVERIFY_TTL_SECONDS });
   await env.TOPIC_MAP.delete(`retry:${userId}`);
@@ -6022,16 +6256,24 @@ async function resetUserVerificationAndRequireReverify(env, { userId, userKey, o
     pendingMsgId,
     reason
   });
-  await verificationModule.sendVerificationChallenge(userId, env, pendingMsgId || null);
+  const accepted = await verificationModule.sendVerificationChallenge(userId, env, pendingMsgId || null);
+  return accepted ? { status: "deferred" } : { status: "failed", code: "verification_rate_limited" };
 }
 function parseAdminIdAllowlist(env) {
   const set = parseIdAllowlistSet(env.ADMIN_IDS);
   return set.size > 0 ? set : null;
 }
+function isConfiguredAdmin(env, userId) {
+  return idAllowlistHas(env.OWNER_IDS, userId) || parseAdminIdAllowlist(env)?.has(String(userId));
+}
+async function getGroupAdminStatus(env, userId) {
+  const response = await tgCall(env, "getChatMember", { chat_id: env.SUPERGROUP_ID, user_id: userId });
+  if (!response.ok) return deliveryFailure(response);
+  const status = response.result?.status;
+  return { status: status === "creator" || status === "administrator" ? "authorized" : "denied" };
+}
 async function isAdminUser(env, userId) {
-  if (idAllowlistHas(env.OWNER_IDS, userId)) return true;
-  const allowlist = parseAdminIdAllowlist(env);
-  if (allowlist && allowlist.has(String(userId))) return true;
+  if (isConfiguredAdmin(env, userId)) return true;
   const cacheKey = String(userId);
   const now = Date.now();
   const cached = adminStatusCache.get(cacheKey);
@@ -6045,12 +6287,9 @@ async function isAdminUser(env, userId) {
     return isAdmin;
   }
   try {
-    const res = await tgCall(env, "getChatMember", {
-      chat_id: env.SUPERGROUP_ID,
-      user_id: userId
-    });
-    const status = res.result?.status;
-    const isAdmin = res.ok && (status === "creator" || status === "administrator");
+    const result = await getGroupAdminStatus(env, userId);
+    if (result.status !== "authorized" && result.status !== "denied") return false;
+    const isAdmin = result.status === "authorized";
     await ephemeralStore(env).setAdminCache(userId, isAdmin, CONFIG.ADMIN_CACHE_TTL_SECONDS);
     setBoundedCache(adminStatusCache, cacheKey, { ts: now, isAdmin }, ADMIN_STATUS_MAX_ENTRIES);
     return isAdmin;
@@ -6058,18 +6297,6 @@ async function isAdminUser(env, userId) {
     Logger.warn("admin_check_failed", { userId, error: e?.message });
     return false;
   }
-}
-async function getAllKeys(env, prefix, maxPages = 0) {
-  const allKeys = [];
-  let cursor = void 0;
-  let pages = 0;
-  do {
-    const result = await env.TOPIC_MAP.list({ prefix, cursor });
-    allKeys.push(...result.keys);
-    cursor = result.list_complete ? void 0 : result.cursor;
-    pages += 1;
-  } while (cursor && (maxPages <= 0 || pages < maxPages));
-  return allKeys;
 }
 function shuffleArray(arr) {
   const array = [...arr];
@@ -6091,7 +6318,7 @@ var legacyApp = {
    * @param {object|null} [parsedUpdate] - POST / 的 webhook update 由 app.js 解析后透传，
    *   避免此处二次读取请求体（GET /verify 与 POST /verify-callback 仍自行处理）
    */
-  async fetch(request, env, ctx, parsedUpdate = null) {
+  async fetch(request, env, ctx, parsedUpdate = null, reclaimed = false) {
     if (!env.TOPIC_MAP) return new Response("Error: KV 'TOPIC_MAP' not bound.");
     if (!env.BOT_TOKEN) return new Response("Error: BOT_TOKEN not set.");
     if (!env.SUPERGROUP_ID) return new Response("Error: SUPERGROUP_ID not set.");
@@ -6199,15 +6426,27 @@ var legacyApp = {
           }
           return verifyJsonResponse({ success: false, error: "code_invalid_or_expired" }, 403);
         }
+        await ensureMigrations(env.TG_BOT_DB);
+        const pendingKey = `pending_turnstile:${userId}`;
+        const pendingIdsStr = await env.TOPIC_MAP.get(pendingKey);
+        let pendingIds = [];
+        if (pendingIdsStr) {
+          try {
+            pendingIds = JSON.parse(pendingIdsStr);
+          } catch (e) {
+            Logger.error("pending_turnstile_parse_failed", e, { userId });
+          }
+        }
         await ephemeralStore(env).setVerification(userId, {
           ttl: CONFIG.VERIFIED_EXPIRE_SECONDS,
           verifiedAt: Date.now()
         });
         await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+        const pending = await verificationModule.preparePendingMessages(userId, pendingIds, env);
         await env.TOPIC_MAP.delete(`turnstile_code:${code}`);
         await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
         Logger.info("turnstile_verification_success", { userId });
-        await bumpDailyStat(normalizedEnv, "verifies", 1);
+        await bumpDailyStat(normalizedEnv, "verifies", 1).catch((error) => Logger.warn("verification_stat_failed", { error: error?.message }));
         const verifyMsgId = await env.TOPIC_MAP.get(`turnstile_msg:${code}`);
         ctx.waitUntil((async () => {
           if (verifyMsgId) {
@@ -6226,29 +6465,11 @@ var legacyApp = {
             parse_mode: "HTML"
           });
         })());
-        const pendingKey = `pending_turnstile:${userId}`;
-        const pendingIdsStr = await env.TOPIC_MAP.get(pendingKey);
-        let pendingCount = 0;
-        if (pendingIdsStr) {
-          try {
-            const pendingIds = JSON.parse(pendingIdsStr);
-            if (Array.isArray(pendingIds) && pendingIds.length > 0) {
-              pendingCount = Math.min(pendingIds.length, CONFIG.PENDING_MAX_MESSAGES);
-              const limited = pendingIds.slice(-CONFIG.PENDING_MAX_MESSAGES);
-              ctx.waitUntil((async () => {
-                try {
-                  await verificationModule.forwardPendingMessageIds(userId, limited, normalizedEnv, ctx, { from: null });
-                } catch (e) {
-                  Logger.error("pending_turnstile_forward_failed", e, { userId });
-                }
-                await env.TOPIC_MAP.delete(pendingKey);
-              })());
-            }
-          } catch (e) {
-            Logger.error("pending_turnstile_parse_failed", e, { userId });
-          }
+        if (pending.length) {
+          ctx.waitUntil(verificationModule.forwardPendingMessages(userId, pending, normalizedEnv).catch((error) => Logger.error("pending_turnstile_forward_failed", error, { userId })));
+          await env.TOPIC_MAP.delete(pendingKey);
         }
-        return verifyJsonResponse({ success: true, pendingCount });
+        return verifyJsonResponse({ success: true, pendingCount: pending.length });
       } catch (e) {
         Logger.error("verify_callback_error", e);
         return verifyJsonResponse({ success: false, error: "server_error" }, 500);
@@ -6282,8 +6503,9 @@ var legacyApp = {
     }
     const msg = update.message;
     if (!msg) return new Response("OK");
-    if (Math.random() < CONFIG.MEDIA_GROUP_CLEANUP_PROBABILITY) {
-      ctx.waitUntil(mediaGroup.flushExpiredMediaGroups(normalizedEnv, Date.now()));
+    if (reclaimed) {
+      const previous = await findPreviousDelivery(normalizedEnv, msg);
+      if (previous) return updateDeliveryResult(previous);
     }
     if (Math.random() < 0.01) {
       pruneMessageHashCache(Date.now());
@@ -6306,7 +6528,7 @@ var legacyApp = {
             return new Response("OK");
           }
         }
-        await handlePrivateMessage(msg, normalizedEnv, ctx);
+        return updateDeliveryResult(await handlePrivateMessage(msg, normalizedEnv, ctx));
       } catch (e) {
         try {
           await tgCall(normalizedEnv, "sendMessage", {
@@ -6320,8 +6542,8 @@ var legacyApp = {
           userId: msg.chat.id,
           updateId: update?.update_id
         });
+        return updateDeliveryResult({ status: "unknown", code: "private_message_failed" });
       }
-      return new Response("OK");
     }
     if (msg.chat && String(msg.chat.id) === normalizedEnv.SUPERGROUP_ID) {
       if (msg.forum_topic_closed && msg.message_thread_id) {
@@ -6335,8 +6557,7 @@ var legacyApp = {
       const text = (msg.text || "").trim();
       const isCommand = !!text && text.startsWith("/");
       if (msg.message_thread_id || isCommand) {
-        await handleAdminReply(msg, normalizedEnv, ctx, update?.update_id);
-        return new Response("OK");
+        return updateDeliveryResult(await handleAdminReply(msg, normalizedEnv, ctx, update?.update_id));
       }
     }
     return new Response("OK");
@@ -6374,19 +6595,24 @@ async function handlePrivateMessage(msg, env, ctx) {
     }
     return;
   }
-  const [isBanned, isMuted] = await Promise.all([
+  const [isBanned, isMuted, storedUser] = await Promise.all([
     env.TOPIC_MAP.get(`banned:${userId}`),
-    env.TOPIC_MAP.get(`muted:${userId}`)
+    env.TOPIC_MAP.get(`muted:${userId}`),
+    createD1Storage(env.TG_BOT_DB).getUser(userId)
   ]);
   const policyResult = await evaluateLegacyPolicy(env, msg, {
     userId,
-    status: isBanned ? "banned" : "active"
-  });
+    status: isBanned ? "banned" : storedUser?.status ?? "active"
+  }, storedUser);
   if (policyResult.reason === "banned") {
     await sendHourlyNotice(env, userId, noticeKey.ban(userId), USER_COPY.bannedHourly);
     return;
   }
-  if (isMuted) {
+  if (policyResult.reason === "closed") {
+    await tgCall(env, "sendMessage", { chat_id: userId, text: USER_COPY.conversationClosed });
+    return;
+  }
+  if (isMuted || storedUser?.isMuted) {
     await sendHourlyNotice(env, userId, noticeKey.mute(userId), USER_COPY.mutedHourly);
     return;
   }
@@ -6414,8 +6640,8 @@ async function handlePrivateMessage(msg, env, ctx) {
   if (policyResult.action === "require_verification") {
     const isStart = msg.text && /^\/start(\s|$)/i.test(removeCommandBotSuffix(msg.text.trim()));
     const pendingMsgId = isStart ? null : msg.message_id;
-    await verificationModule.sendVerificationChallenge(userId, env, pendingMsgId, msg.from);
-    return;
+    const accepted = await verificationModule.sendVerificationChallenge(userId, env, pendingMsgId, msg.from);
+    return accepted ? void 0 : { status: "failed", code: "verification_rate_limited" };
   }
   if (policyResult.autoReply) {
     try {
@@ -6433,32 +6659,33 @@ async function handlePrivateMessage(msg, env, ctx) {
   } else {
     await bumpDailyStat(env, "messages_in", 1);
   }
-  await forwardToTopic(msg, userId, key, env, ctx);
+  return forwardToTopic(msg, userId, key, env, ctx);
 }
-async function forwardToTopic(msg, userId, key, env, ctx) {
+async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } = {}) {
   const retryKey = `retry:${userId}`;
   const [needsVerify, initialRec, retryRaw] = await Promise.all([
     env.TOPIC_MAP.get(`needs_verify:${userId}`),
-    safeGetJSON(env, key, null),
+    topicBinding.read(env, userId),
     env.TOPIC_MAP.get(retryKey)
   ]);
   if (needsVerify) {
-    await verificationModule.sendVerificationChallenge(userId, env, msg.message_id || null, msg.from);
-    return;
+    if (fromQueue) return { status: "retryable", code: "verification_not_visible", retryAfter: 60 };
+    const accepted = await verificationModule.sendVerificationChallenge(userId, env, msg.message_id || null, msg.from);
+    return accepted ? { status: "deferred" } : { status: "failed", code: "verification_rate_limited" };
   }
   let rec = initialRec;
   if (rec && rec.closed) {
     await tgCall(env, "sendMessage", { chat_id: userId, text: USER_COPY.conversationClosed });
-    return;
+    return { status: "rejected" };
   }
   const retryCount = parseInt(retryRaw ?? "0", 10);
   if (retryCount > CONFIG.MAX_RETRY_ATTEMPTS) {
     await tgCall(env, "sendMessage", { chat_id: userId, text: USER_COPY.retryExceeded });
     await env.TOPIC_MAP.delete(retryKey);
-    return;
+    return { status: "rejected" };
   }
   if (!rec || !rec.thread_id) {
-    rec = await getOrCreateUserTopicRec(msg.from, key, env, userId);
+    rec = await getOrCreateUserTopicRec(msg.from, env, userId);
     if (!rec || !rec.thread_id) {
       throw new Error("\u521B\u5EFA\u8BDD\u9898\u5931\u8D25");
     }
@@ -6474,7 +6701,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         });
         if (edit?.ok) {
           rec.title = title;
-          await env.TOPIC_MAP.put(key, JSON.stringify(rec));
+          await topicBinding.cache(env, userId, rec);
         }
       }
     } catch (e) {
@@ -6482,38 +6709,29 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
     }
   }
   if (rec.thread_id) {
-    const mappingKey = String(rec.thread_id);
-    const cachedMapping = threadMappingCache.get(mappingKey);
-    if (!cachedMapping || Date.now() - cachedMapping.ts >= THREAD_MAPPING_CACHE_TTL_MS) {
-      const mappedUser = await env.TOPIC_MAP.get(`thread:${rec.thread_id}`);
-      if (!mappedUser) {
-        await env.TOPIC_MAP.put(`thread:${rec.thread_id}`, String(userId));
-      }
-      setBoundedCache(threadMappingCache, mappingKey, { ts: Date.now() }, THREAD_MAPPING_CACHE_MAX_ENTRIES);
-    }
-  }
-  if (rec.thread_id) {
     const healthResult = await checkThreadHealth(rec.thread_id, env, { userId, retryKey });
     if (healthResult.action === "reverify") {
-      await resetUserVerificationAndRequireReverify(env, {
+      if (fromQueue) return { status: "failed", code: "topic_missing" };
+      const result2 = await resetUserVerificationAndRequireReverify(env, {
         userId,
         userKey: key,
         oldThreadId: rec.thread_id,
         pendingMsgId: msg.message_id,
         reason: `health_check:${healthResult.status}`
       });
-      return;
+      if (result2.status === "failed") {
+        await tgCall(env, "sendMessage", { chat_id: userId, text: VERIFY_COPY.pendingSendFailed });
+      }
+      return result2;
     }
   }
-  if (msg.media_group_id) {
-    await mediaGroup.handleMediaGroup(msg, env, ctx, {
-      direction: "p2t",
-      targetChat: env.SUPERGROUP_ID,
-      threadId: rec.thread_id
-    });
-    return;
+  const destination = { direction: "user_to_admin", targetChatId: env.SUPERGROUP_ID, topicId: rec.thread_id, userId };
+  if (msg.media_group_id) return mediaGroup.handleMediaGroup(msg, env, ctx, destination);
+  const result = await executeMessageForward(msg, userId, rec.thread_id, env, { fromQueue });
+  if (result.code === "topic_binding_changed" && !fromQueue) {
+    await tgCall(env, "sendMessage", { chat_id: userId, text: VERIFY_COPY.pendingSendFailed });
   }
-  await executeMessageForward(msg, userId, rec.thread_id, env);
+  return fromQueue ? result : trackDeliveryResult(env, msg, destination, result);
 }
 async function checkThreadHealth(threadId, env, { userId, retryKey }) {
   const cacheKey = threadId;
@@ -6565,7 +6783,7 @@ async function checkThreadHealth(threadId, env, { userId, retryKey }) {
   );
   return { action: "ok", status: "ok" };
 }
-async function executeMessageForward(msg, userId, threadId, env) {
+async function executeMessageForward(msg, userId, threadId, env, { fromQueue = false } = {}) {
   const res = await tgCall(env, "forwardMessage", {
     chat_id: env.SUPERGROUP_ID,
     from_chat_id: userId,
@@ -6574,21 +6792,15 @@ async function executeMessageForward(msg, userId, threadId, env) {
   });
   const resThreadId = res.result?.message_thread_id;
   if (res.ok && resThreadId !== void 0 && resThreadId !== null && Number(resThreadId) !== Number(threadId)) {
-    await handleForwardRedirect(res, msg, userId, threadId, env, "forward_redirected_to_general");
-    return;
+    return handleForwardRedirect(res, msg, userId, threadId, env, { fromQueue });
   }
-  if (res.ok && (resThreadId === void 0 || resThreadId === null)) {
-    const probe = await probeForumThread(env, threadId, { userId, reason: "forward_result_missing_thread_id" });
-    if (probe.status !== "ok") {
-      await handleForwardRedirect(res, msg, userId, threadId, env, `forward_missing_thread_id:${probe.status}`);
-      return;
-    }
+  if (res.ok && resThreadId == null) {
+    return { status: "unknown", code: "forward_thread_unconfirmed" };
   }
   if (!res.ok) {
-    await handleForwardFailure(res, msg, userId, threadId, env);
-    return;
+    return handleForwardFailure(res, msg, userId, threadId, env, { fromQueue });
   }
-  await saveLegacyMessageLink(env, {
+  return messageDelivery.confirm(env, {
     direction: "user_to_admin",
     message: msg,
     targetChatId: env.SUPERGROUP_ID,
@@ -6597,23 +6809,30 @@ async function executeMessageForward(msg, userId, threadId, env) {
     userId
   });
 }
-async function handleForwardRedirect(res, msg, userId, threadId, env, reason) {
-  Logger.warn("forward_redirected", { userId, expectedThreadId: threadId, reason });
-  if (res.result?.message_id) {
-    try {
-      await tgCall(env, "deleteMessage", {
-        chat_id: env.SUPERGROUP_ID,
-        message_id: res.result.message_id
-      });
-    } catch {
-    }
+async function handleForwardRedirect(res, msg, userId, threadId, env, { fromQueue }) {
+  Logger.warn("forward_redirected", { userId, expectedThreadId: threadId, actualThreadId: res.result.message_thread_id });
+  const messageId = res.result.message_id;
+  if (messageId == null) return { status: "unknown", code: "redirect_cleanup_unconfirmed" };
+  const deleted = await tgCall(env, "deleteMessage", {
+    chat_id: env.SUPERGROUP_ID,
+    message_id: messageId
+  });
+  if (!deleted.ok || fromQueue) {
+    await resetUserVerificationAndRequireReverify(env, {
+      userId,
+      userKey: `user:${userId}`,
+      oldThreadId: threadId,
+      pendingMsgId: null,
+      reason: "forward_redirected_to_general"
+    });
+    return deleted.ok ? { status: "failed", code: "topic_missing" } : { status: "unknown", code: "redirect_cleanup_unconfirmed" };
   }
-  await resetUserVerificationAndRequireReverify(env, {
+  return resetUserVerificationAndRequireReverify(env, {
     userId,
     userKey: `user:${userId}`,
     oldThreadId: threadId,
-    pendingMsgId: msg?.message_id || res.result?.message_id,
-    reason
+    pendingMsgId: msg.message_id,
+    reason: "forward_redirected_to_general"
   });
 }
 var adminAlertThrottle = createThrottle({ windowMs: CONFIG.ALERT_THROTTLE_MS });
@@ -6632,7 +6851,7 @@ async function notifyAdmin(env, type, text) {
     Logger.warn("admin_alert_failed", { type, error: e?.message });
   }
 }
-async function handleForwardFailure(res, msg, userId, threadId, env) {
+async function handleForwardFailure(res, msg, userId, threadId, env, { fromQueue }) {
   const desc = normalizeTgDescription(res.description);
   if (isTopicMissingOrDeleted(desc)) {
     Logger.warn("forward_failed_topic_missing", {
@@ -6640,33 +6859,31 @@ async function handleForwardFailure(res, msg, userId, threadId, env) {
       threadId,
       errorDescription: res.description
     });
-    await resetUserVerificationAndRequireReverify(env, {
+    if (fromQueue) return { status: "failed", code: "topic_missing" };
+    return resetUserVerificationAndRequireReverify(env, {
       userId,
       userKey: `user:${userId}`,
       oldThreadId: threadId,
       pendingMsgId: msg.message_id,
       reason: "forward_failed_topic_missing"
     });
-    return;
   }
-  const category = classifyTelegramError({
-    status: res.error_code,
-    description: res.description
-  }).category;
-  if (category === "chat_not_found") throw new Error(`\u7FA4\u7EC4ID\u9519\u8BEF: ${env.SUPERGROUP_ID}`);
-  if (desc.includes("not enough rights")) throw new Error("\u673A\u5668\u4EBA\u6743\u9650\u4E0D\u8DB3 (\u9700 Manage Topics)");
-  Logger.warn("forward_fallback_to_copy", {
-    userId,
-    threadId,
-    originalError: res.description
+  const failure = deliveryFailure(res);
+  if (failure.status !== "failed") return failure;
+  if (failure.code === "chat_not_found" || desc.includes("not enough rights")) {
+    await tgCall(env, "sendMessage", { chat_id: userId, text: USER_COPY.systemBusy });
+    return failure;
+  }
+  Logger.warn("forward_fallback_to_copy", { userId, threadId, originalError: res.description });
+  const copied = await messageDelivery.copy(env, {
+    direction: "user_to_admin",
+    message: msg,
+    targetChatId: env.SUPERGROUP_ID,
+    topicId: threadId,
+    userId
   });
-  const copyRes = await tgCall(env, "copyMessage", {
-    chat_id: env.SUPERGROUP_ID,
-    from_chat_id: userId,
-    message_id: msg.message_id,
-    message_thread_id: threadId
-  });
-  if (!copyRes.ok) {
+  const copyRes = copied.response;
+  if (copyRes && copied.status === "failed") {
     Logger.error("forward_and_copy_both_failed", copyRes.description, { userId, threadId });
     await notifyAdmin(
       env,
@@ -6679,6 +6896,7 @@ async function handleForwardFailure(res, msg, userId, threadId, env) {
       )
     );
   }
+  return { ...copied, method: "copyMessage" };
 }
 function removeCommandBotSuffix(text) {
   if (!text || !text.startsWith("/")) return text;
@@ -6686,29 +6904,21 @@ function removeCommandBotSuffix(text) {
 }
 async function handleAdminReply(msg, env, ctx, updateId) {
   try {
-    await _handleAdminReplyInner(msg, env, ctx);
+    return await _handleAdminReplyInner(msg, env, ctx);
   } catch (e) {
     Logger.error("admin_reply_failed", e, {
       threadId: msg?.message_thread_id,
       senderId: msg?.from?.id,
       updateId
     });
+    return { status: "unknown", code: "admin_reply_failed" };
   }
 }
 function isOwnerUser(env, userId) {
   return idAllowlistHas(env.OWNER_IDS, userId);
 }
 async function resolveThreadIdForUser(env, userId) {
-  const rec = await safeGetJSON(env, `user:${userId}`, null);
-  if (rec?.thread_id) return rec.thread_id;
-  if (env.TG_BOT_DB) {
-    try {
-      const u = await createD1Storage(env.TG_BOT_DB).getUser(userId);
-      if (u?.topicId) return u.topicId;
-    } catch {
-    }
-  }
-  return null;
+  return (await topicBinding.read(env, userId))?.thread_id ?? null;
 }
 async function _handleAdminReplyInner(msg, env, ctx) {
   const threadId = msg.message_thread_id;
@@ -6784,40 +6994,7 @@ async function _handleAdminReplyInner(msg, env, ctx) {
     await adminActions.listWords(env, threadId);
     return;
   }
-  let userId = null;
-  const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
-  if (mappedUser) {
-    userId = Number(mappedUser);
-  } else if (threadNotFoundCache.has(threadId) && Date.now() - threadNotFoundCache.get(threadId) < THREAD_NOT_FOUND_TTL_MS) {
-    if (isCommand) {
-      await tgCall(env, "sendMessage", {
-        chat_id: env.SUPERGROUP_ID,
-        message_thread_id: threadId,
-        text: ADMIN_COPY.threadNotLinked
-      });
-    }
-    return;
-  } else {
-    const scanLimit = 200;
-    const scanBatch = 20;
-    const listed = await env.TOPIC_MAP.list({ prefix: "user:", limit: scanLimit });
-    const candidates = listed.keys || [];
-    for (let i = 0; i < candidates.length && !userId; i += scanBatch) {
-      const batch = candidates.slice(i, i + scanBatch);
-      const results = await Promise.all(batch.map(async ({ name }) => {
-        const rec = await safeGetJSON(env, name, null);
-        return rec && Number(rec.thread_id) === Number(threadId) ? name : null;
-      }));
-      const hit = results.find(Boolean);
-      if (hit) userId = Number(hit.slice(5));
-    }
-    if (!userId) {
-      if (threadNotFoundCache.size >= THREAD_NOT_FOUND_MAX_ENTRIES) {
-        threadNotFoundCache.delete(threadNotFoundCache.keys().next().value);
-      }
-      threadNotFoundCache.set(threadId, Date.now());
-    }
-  }
+  const userId = await topicBinding.resolveUser(env, threadId);
   if (!userId) {
     if (isCommand) {
       await tgCall(env, "sendMessage", {
@@ -6890,72 +7067,154 @@ async function _handleAdminReplyInner(msg, env, ctx) {
     await adminActions.note(env, threadId, userId, text);
     return;
   }
-  if (msg.media_group_id) {
-    await mediaGroup.handleMediaGroup(msg, env, ctx, { direction: "t2p", targetChat: userId, threadId: void 0 });
+  const destination = { direction: "admin_to_user", targetChatId: userId, topicId: threadId, userId };
+  if (msg.media_group_id) return mediaGroup.handleMediaGroup(msg, env, ctx, destination);
+  const result = await messageDelivery.copy(env, { ...destination, message: msg });
+  const tracked = await trackDeliveryResult(env, msg, { ...destination, method: "copyMessage" }, result);
+  if (tracked.status !== "delivered") {
+    await notifyReplyDelivery(env, threadId, msg.message_id, tracked);
+  }
+  return tracked;
+}
+async function findPreviousDelivery(env, message) {
+  const sourceChat = message.chat?.id;
+  const direction = message.chat?.type === "private" ? "user_to_admin" : String(sourceChat) === env.SUPERGROUP_ID ? "admin_to_user" : null;
+  if (!direction) return null;
+  const sourceId = message.message_id;
+  const key = message.media_group_id == null ? ["reference", direction, sourceChat, sourceId].join(":") : null;
+  const [link, job] = await Promise.all([
+    createD1Storage(env.TG_BOT_DB).getMessageLink(direction, sourceChat, sourceId),
+    key ? createDeliveryStore(env.TG_BOT_DB).get(key) : null
+  ]);
+  if (link || job?.state === "done") return { status: "delivered" };
+  if (job?.state === "ready" || job?.state === "running") return { status: "queued" };
+  if (job?.state === "failed") return { status: "failed", code: job.error_code || "delivery_failed" };
+  return null;
+}
+async function trackDeliveryResult(env, msg, destination, result) {
+  if (!["retryable", "unknown", "failed"].includes(result.status)) return result;
+  const sourceChatId = msg.chat.id;
+  const key = ["reference", destination.direction, sourceChatId, msg.message_id].join(":");
+  const item = { id: msg.message_id, senderId: msg.from?.id };
+  const target = { ...destination, sourceChatId, method: result.method || destination.method || "forwardMessage" };
+  const store = createDeliveryStore(env.TG_BOT_DB);
+  const now = Date.now();
+  if (result.status === "retryable") {
+    const retryAfter = Math.max(1, Number(result.retryAfter) || 5);
+    const queued = await store.enqueue(key, "reference", target, item.id, item, now + retryAfter * 1e3, now);
+    if (queued) return { status: "queued" };
+    const existing = await store.get(key);
+    if (existing?.state === "ready" || existing?.state === "running") return { status: "queued" };
+    return { status: "unknown", code: "delivery_already_processed" };
+  }
+  await store.recordFailure(key, target, item, result.code, now);
+  return result;
+}
+async function enqueueVerificationReplay(env, userId, messageId) {
+  const key = ["reference", "user_to_admin", userId, messageId].join(":");
+  const now = Date.now();
+  const queued = await createDeliveryStore(env.TG_BOT_DB).enqueue(
+    key,
+    "verification",
+    { direction: "user_to_admin", userId, sourceChatId: userId, targetChatId: env.SUPERGROUP_ID },
+    messageId,
+    { id: messageId },
+    now,
+    now
+  );
+  return queued ? key : null;
+}
+async function runVerificationReplay(env, key) {
+  return await deliveryRunner.run(env, key, { reportFailure: false }) || { status: "skipped" };
+}
+async function userDeliveryBlocked(env, userId, user) {
+  const [banned, muted] = await Promise.all([
+    env.TOPIC_MAP.get(`banned:${userId}`),
+    env.TOPIC_MAP.get(`muted:${userId}`)
+  ]);
+  return Boolean(banned || muted || user?.status === "banned" || user?.status === "closed" || user?.topicState === "closed" || user?.isMuted);
+}
+async function deliverQueuedMessage(env, job) {
+  const { direction, userId, sourceChatId, targetChatId, topicId, method } = job.destination;
+  const store = createD1Storage(env.TG_BOT_DB);
+  const user = await store.getUser(userId);
+  const items = Object.values(job.items);
+  if (job.kind === "verification") {
+    if (String(targetChatId) !== String(env.SUPERGROUP_ID) || await userDeliveryBlocked(env, userId, user)) {
+      return { status: "failed", code: "conversation_unavailable" };
+    }
+    if (!await getVerificationState(env, userId, user) || await env.TOPIC_MAP.get(`needs_verify:${userId}`)) {
+      return { status: "retryable", code: "verification_not_visible", retryAfter: 60 };
+    }
+    const messageId = items[0].id;
+    if (await store.getMessageLink(direction, sourceChatId, messageId)) return { status: "delivered", duplicate: true };
+    const message2 = { chat: { id: sourceChatId }, message_id: messageId };
+    const result = await forwardToTopic(message2, userId, `user:${userId}`, env, null, { fromQueue: true });
+    if (result.status === "rejected") return { status: "failed", code: "conversation_unavailable" };
+    return result;
+  }
+  const group = direction === "user_to_admin" ? targetChatId : sourceChatId;
+  if (String(group) !== String(env.SUPERGROUP_ID) || user?.topicId !== String(topicId)) {
+    return { status: "failed", code: "topic_binding_changed" };
+  }
+  if (direction === "user_to_admin" && (await userDeliveryBlocked(env, userId, user) || !await getVerificationState(env, userId, user) || await env.TOPIC_MAP.get(`needs_verify:${userId}`))) {
+    return { status: "failed", code: "conversation_unavailable" };
+  }
+  if (direction === "admin_to_user") {
+    const senders = new Set(items.map((item) => item.senderId));
+    for (const id of senders) {
+      if (!id) return { status: "failed", code: "sender_unauthorized" };
+      if (isConfiguredAdmin(env, id)) continue;
+      const authorization = await getGroupAdminStatus(env, id);
+      if (authorization.status === "authorized") continue;
+      if (authorization.status === "retryable" || authorization.status === "unknown") {
+        return { status: "retryable", code: "admin_check_unavailable", retryAfter: authorization.retryAfter };
+      }
+      return { status: "failed", code: authorization.status === "denied" ? "sender_unauthorized" : "admin_check_failed" };
+    }
+  }
+  if (job.kind === "album") return mediaGroup.deliver(env, job);
+  const message = { chat: { id: sourceChatId }, message_id: items[0].id };
+  if (method === "copyMessage") {
+    return messageDelivery.copy(env, { ...job.destination, message });
+  }
+  return executeMessageForward(message, userId, topicId, env, { fromQueue: true });
+}
+async function notifyReplyDelivery(env, threadId, messageId, result) {
+  const text = {
+    user_unreachable: "\u26A0\uFE0F \u7528\u6237\u5DF2\u5C4F\u853D\u673A\u5668\u4EBA\uFF0C\u56DE\u590D\u672A\u9001\u8FBE\u3002",
+    queued: "\u23F3 Telegram \u9650\u6D41\uFF0C\u56DE\u590D\u5DF2\u6392\u961F\u7B49\u5F85\u91CD\u8BD5\u3002",
+    unknown: "\u26A0\uFE0F \u65E0\u6CD5\u786E\u8BA4\u56DE\u590D\u662F\u5426\u9001\u8FBE\u3002"
+  }[result.status === "unknown" ? "unknown" : result.code || result.status] || "\u26A0\uFE0F \u56DE\u590D\u672A\u9001\u8FBE\u3002";
+  await tgCall(env, "sendMessage", {
+    chat_id: env.SUPERGROUP_ID,
+    message_thread_id: threadId,
+    reply_parameters: { message_id: Number(messageId), allow_sending_without_reply: true },
+    text
+  });
+}
+async function notifyQueuedDeliveryFailure(env, job, result) {
+  const { direction, userId, topicId } = job.destination;
+  if (direction === "admin_to_user") {
+    const first = Object.values(job.items)[0];
+    if (result.code !== "topic_binding_changed") await notifyReplyDelivery(env, topicId, first.id, result);
     return;
   }
-  const response = await tgCall(env, "copyMessage", {
+  await tgCall(env, "sendMessage", {
     chat_id: userId,
-    from_chat_id: env.SUPERGROUP_ID,
-    message_id: msg.message_id
+    text: result.status === "unknown" ? VERIFY_COPY.pendingDeliveryUnconfirmed : VERIFY_COPY.pendingSendFailed
   });
-  if (response.ok) {
-    await saveLegacyMessageLink(env, {
-      direction: "admin_to_user",
-      message: msg,
-      targetChatId: userId,
-      targetMessageId: response.result?.message_id,
-      topicId: threadId,
-      userId
-    });
-  }
 }
-async function createTopic(from, key, env, userId) {
+async function createTopic(from, env) {
   const title = buildTopicTitle(from);
   if (!env.SUPERGROUP_ID.toString().startsWith("-100")) throw new Error("SUPERGROUP_ID\u5FC5\u987B\u4EE5-100\u5F00\u5934");
   const res = await tgCall(env, "createForumTopic", { chat_id: env.SUPERGROUP_ID, name: title });
   if (!res.ok) throw new Error(`\u521B\u5EFA\u8BDD\u9898\u5931\u8D25: ${res.description}`);
-  const rec = { thread_id: res.result.message_thread_id, title, closed: false };
-  await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-  if (userId) {
-    await env.TOPIC_MAP.put(`thread:${rec.thread_id}`, String(userId));
-  }
-  return rec;
+  return { thread_id: res.result.message_thread_id, title, closed: false };
 }
 async function updateThreadStatus(threadId, isClosed, env) {
-  try {
-    const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
-    if (mappedUser) {
-      const userKey = `user:${mappedUser}`;
-      const rec = await safeGetJSON(env, userKey, null);
-      if (rec && Number(rec.thread_id) === Number(threadId)) {
-        rec.closed = isClosed;
-        await env.TOPIC_MAP.put(userKey, JSON.stringify(rec));
-        Logger.info("thread_status_updated", { threadId, isClosed, updatedCount: 1 });
-        return;
-      }
-      await env.TOPIC_MAP.delete(`thread:${threadId}`);
-    }
-    const allKeys = await getAllKeys(env, "user:", TOPIC_SCAN_MAX_PAGES);
-    const updates = [];
-    const scanBatch = 20;
-    for (let i = 0; i < allKeys.length; i += scanBatch) {
-      const batch = allKeys.slice(i, i + scanBatch);
-      const records = await Promise.all(batch.map(({ name }) => safeGetJSON(env, name, null)));
-      for (let j = 0; j < batch.length; j += 1) {
-        const rec = records[j];
-        if (rec && Number(rec.thread_id) === Number(threadId)) {
-          rec.closed = isClosed;
-          updates.push(env.TOPIC_MAP.put(batch[j].name, JSON.stringify(rec)));
-        }
-      }
-    }
-    await Promise.all(updates);
-    Logger.info("thread_status_updated", { threadId, isClosed, updatedCount: updates.length });
-  } catch (e) {
-    Logger.error("thread_status_update_failed", e, { threadId, isClosed });
-    throw e;
-  }
+  const userId = await topicBinding.resolveUser(env, threadId);
+  if (userId) await topicBinding.setClosed(env, userId, threadId, isClosed);
 }
 function buildTopicTitle(from) {
   const src = from || {};
@@ -6989,10 +7248,18 @@ function getTelegramClient(env, timeout = CONFIG.API_TIMEOUT_MS) {
   }
   return client;
 }
+var NON_IDEMPOTENT_TELEGRAM_METHODS = /* @__PURE__ */ new Set([
+  "forwardMessage",
+  "copyMessage",
+  "copyMessages",
+  "createForumTopic"
+]);
 async function tgCall(env, method, body, timeout = CONFIG.API_TIMEOUT_MS) {
   const client = getTelegramClient(env, timeout);
   try {
-    return await client.call(method, body);
+    return await client.call(method, body, {
+      retryAmbiguous: !NON_IDEMPOTENT_TELEGRAM_METHODS.has(method)
+    });
   } catch (error) {
     if (error instanceof TelegramApiError) {
       Logger.error("telegram_api_failed", error, {
@@ -7000,8 +7267,10 @@ async function tgCall(env, method, body, timeout = CONFIG.API_TIMEOUT_MS) {
         category: error.category,
         attempts: error.attempts
       });
-      return error.response || {
+      return {
+        ...error.response,
         ok: false,
+        category: error.category,
         error_code: error.status || void 0,
         description: error.message,
         parameters: error.retryAfter ? { retry_after: error.retryAfter } : void 0
@@ -7013,14 +7282,25 @@ async function tgCall(env, method, body, timeout = CONFIG.API_TIMEOUT_MS) {
 var workerApp = createApp({
   handleFetch: legacyApp.fetch.bind(legacyApp)
 });
+async function runScheduled(event, env) {
+  const normalizedEnv = normalizeEnv(env);
+  await ensureMigrations(normalizedEnv.TG_BOT_DB);
+  const drain = async () => {
+    validateBaseEnv(normalizedEnv);
+    await deliveryRunner.drain(normalizedEnv);
+  };
+  const delivery = drain().catch((error) => Logger.error("scheduled_delivery_failed", error));
+  if (event.cron === "* * * * *") return delivery;
+  await Promise.all([
+    delivery,
+    createDeliveryStore(normalizedEnv.TG_BOT_DB).cleanup(Date.now()),
+    workerApp.scheduled(event, normalizedEnv)
+  ]);
+}
 var worker_default = {
   fetch: workerApp.fetch.bind(workerApp),
   scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      workerApp.scheduled(event, env, ctx).catch((error) => {
-        Logger.error("scheduled_failed", error);
-      })
-    );
+    ctx.waitUntil(runScheduled(event, env).catch((error) => Logger.error("scheduled_failed", error)));
   }
 };
 export {

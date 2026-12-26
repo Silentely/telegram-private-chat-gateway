@@ -66,6 +66,22 @@ describe('Update idempotency', () => {
     });
   });
 
+  it('未知投递结果写入失败时仍确认 Update 而不请求 Telegram 重放', async () => {
+    const { storage } = await createStorage();
+    const writeError = new Error('local D1 write test');
+    vi.spyOn(storage, 'failUpdate').mockRejectedValue(writeError);
+    const retry = vi.spyOn(storage, 'markUpdateRetryable');
+    const onPersistenceError = vi.fn();
+    const response = await routeUpdate({ update_id: 43 }, {
+      storage,
+      handleUpdate: async () => ({ deliveryError: 'timeout' }),
+      onPersistenceError,
+    });
+    expect(response.status).toBe(200);
+    expect(retry).not.toHaveBeenCalled();
+    expect(onPersistenceError).toHaveBeenCalledWith(writeError, { updateId: 43 });
+  });
+
   it('retryable 记录重新投递时原子认领重试', async () => {
     const { storage } = await createStorage();
     await storage.claimUpdate('42', 'message', 1000);

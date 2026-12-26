@@ -101,17 +101,51 @@ export const VERSION_1_STATEMENTS = [
     ON admin_audit_log(created_at)`,
 ];
 
+const VERSION_2_STATEMENTS = [
+  'ALTER TABLE users ADD COLUMN topic_state TEXT',
+  `CREATE TABLE IF NOT EXISTS delivery_jobs (
+    job_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    pending TEXT NOT NULL,
+    inflight TEXT,
+    state TEXT NOT NULL DEFAULT 'ready',
+    due_at INTEGER NOT NULL,
+    pending_due_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    claimed_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    last_failed TEXT,
+    seen TEXT NOT NULL DEFAULT '{}'
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_delivery_jobs_due ON delivery_jobs(state, due_at)',
+  "CREATE INDEX IF NOT EXISTS idx_delivery_jobs_claimed ON delivery_jobs(claimed_at) WHERE state = 'running'",
+];
+
 async function runMigrations(db, now) {
   await db.prepare(SCHEMA_MIGRATIONS_SQL).run();
-  const applied = await db.prepare(
+  const getVersion = async () => Number((await db.prepare(
     'SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1',
-  ).first();
-  if (Number(applied?.version ?? 0) >= 1) return;
-
-  await db.batch(VERSION_1_STATEMENTS.map(sql => db.prepare(sql)));
-  await db.prepare(
-    'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
-  ).bind(1, 'initial_schema', now).run();
+  ).first())?.version ?? 0);
+  const applied = await getVersion();
+  const migrations = [
+    [1, 'initial_schema', VERSION_1_STATEMENTS],
+    [2, 'topic_state_and_delivery_jobs', VERSION_2_STATEMENTS],
+  ];
+  for (const [version, name, statements] of migrations) {
+    if (applied >= version) continue;
+    try {
+      await db.batch([
+        ...statements.map(sql => db.prepare(sql)),
+        db.prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .bind(version, name, now),
+      ]);
+    } catch (error) {
+      // 并发实例可能已经完成相同的迁移。
+      if (await getVersion() < version) throw error;
+    }
+  }
 }
 
 export function ensureMigrations(db, now = Date.now()) {

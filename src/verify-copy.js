@@ -30,6 +30,7 @@ export const VERIFY_COPY = {
   systemError: '⚠️ 系统繁忙，请稍后重试。',
   /** 验证通过后自动送达失败（用户需重发） */
   pendingSendFailed: '⚠️ 自动送达失败，请重新发送您的消息。',
+  pendingDeliveryUnconfirmed: '⚠️ 暂时无法确认消息是否送达。',
 
   /** 编辑/私聊成功正文 */
   successBody:
