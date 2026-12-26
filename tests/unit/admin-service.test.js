@@ -153,6 +153,54 @@ describe('管理员服务', () => {
     }));
   });
 
+  it('资料卡关闭 D1 绑定话题时同步 topic_state，解除旧 KV 静音', async () => {
+    const storage = {
+      getAdminUser: vi.fn().mockResolvedValue({ role: 'operator', enabled: true }),
+      getUser: vi.fn().mockResolvedValue({
+        userId: '42', status: 'active', topicId: '88', topicState: 'open', isMuted: true,
+      }),
+      updateUserState: vi.fn().mockResolvedValue({ userId: '42' }),
+      appendAudit: vi.fn(),
+    };
+    const ephemeralStore = {
+      getUserRestriction: vi.fn().mockResolvedValue(true),
+      clearUserRestriction: vi.fn().mockResolvedValue(undefined),
+    };
+    const telegram = { call: vi.fn().mockResolvedValue({ ok: true }) };
+    const service = createAdminService({ storage, ephemeralStore, telegram });
+
+    await service.handleCallbackQuery({ id: 'cb-close', data: 'v1:user:close:42', from: { id: 1 } });
+    expect(storage.updateUserState).toHaveBeenCalledWith('42', { status: 'closed', topicState: 'closed' });
+
+    await service.handleCallbackQuery({ id: 'cb-mute', data: 'v1:user:mute:42', from: { id: 1 } });
+    expect(storage.updateUserState).toHaveBeenLastCalledWith('42', { isMuted: false });
+    expect(ephemeralStore.clearUserRestriction).toHaveBeenCalledWith('42', 'muted');
+  });
+
+  it('资料卡写入失败时返回失败并只提示一次', async () => {
+    const storage = {
+      getAdminUser: vi.fn().mockResolvedValue({ role: 'operator', enabled: true }),
+      getUser: vi.fn().mockResolvedValue({ userId: '42', status: 'active' }),
+      updateUserState: vi.fn().mockRejectedValue(new Error('D1 unavailable')),
+      appendAudit: vi.fn(),
+    };
+    const telegram = { call: vi.fn().mockResolvedValue({ ok: true }) };
+    const logger = { error: vi.fn() };
+    const service = createAdminService({ storage, telegram, logger });
+
+    await expect(service.handleCallbackQuery({
+      id: 'cb-fail', data: 'v1:user:ban:42', from: { id: 1 },
+    })).resolves.toMatchObject({ status: 'failed' });
+    expect(storage.appendAudit).not.toHaveBeenCalled();
+    expect(telegram.call).toHaveBeenCalledTimes(1);
+    expect(telegram.call).toHaveBeenCalledWith('answerCallbackQuery', expect.objectContaining({
+      callback_query_id: 'cb-fail', text: '⚠️ 无法确认操作完成，请检查用户状态。', show_alert: true,
+    }));
+    expect(logger.error).toHaveBeenCalledWith('admin_user_action_failed', expect.any(Error), {
+      userId: '42', action: 'user.ban',
+    });
+  });
+
   it('规则写操作后主动失效策略缓存', async () => {
     const onRulesChanged = vi.fn();
     const storage = {

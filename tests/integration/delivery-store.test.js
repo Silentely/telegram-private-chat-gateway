@@ -104,4 +104,26 @@ describe('D1 投递任务', () => {
     expect(await store.get('reference')).toMatchObject({ state: 'failed', error_code: 'delivery_interrupted' });
     expect(await store.due(6 * 60 * 1000)).toHaveLength(0);
   });
+
+  it('投递过程抛错时按结果未知结算并回调终态', async () => {
+    const db = createMockD1();
+    await ensureMigrations(db);
+    const store = createDeliveryStore(db);
+    await store.enqueue('reference', 'reference', {}, 1, { id: 1 }, 0, 0);
+    const onOutcome = vi.fn();
+    const logger = { warn: vi.fn(), error: vi.fn() };
+    const runner = createDeliveryRunner({
+      deliver: async () => { throw new Error('failed after send'); },
+      onOutcome,
+      logger,
+    });
+    const env = { TG_BOT_DB: db };
+    const result = await runner.run(env, 'reference');
+    expect(result).toEqual({ status: 'unknown', code: 'delivery_interrupted' });
+    await expect(store.get('reference')).resolves.toMatchObject({
+      state: 'failed', error_code: 'delivery_interrupted',
+    });
+    expect(onOutcome).toHaveBeenCalledWith(env, expect.objectContaining({ key: 'reference' }), result);
+    expect(logger.error).toHaveBeenCalledWith('delivery_job_interrupted', expect.any(Error), { kind: 'reference' });
+  });
 });

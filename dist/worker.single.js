@@ -2652,6 +2652,17 @@ function invalidateBlockedWordsCache() {
 var LEGACY_SCAN_LIMIT = 200;
 var LEGACY_MISS_TTL_MS = 5 * 60 * 1e3;
 var LEGACY_MISS_LIMIT = 1e3;
+function resolveTopicRecord(user, legacy) {
+  const legacyFallback = !user || !user.topicId && !user.topicState;
+  const topicId = user?.topicId ?? (legacyFallback ? legacy?.thread_id : null);
+  if (!topicId) return null;
+  const matchesLegacy = String(legacy?.thread_id) === String(topicId);
+  return {
+    thread_id: Number(topicId),
+    title: matchesLegacy ? legacy?.title ?? null : null,
+    closed: user?.topicState === "closed" || user?.topicState == null && (user?.status === "closed" || matchesLegacy && Boolean(legacy?.closed))
+  };
+}
 function createTopicBinding({ safeGetJSON: safeGetJSON2, logger: logger2 }) {
   const legacyMisses = /* @__PURE__ */ new WeakMap();
   async function read(env, userId) {
@@ -2663,14 +2674,9 @@ function createTopicBinding({ safeGetJSON: safeGetJSON2, logger: logger2 }) {
     if (!user?.topicId && !user?.topicState && legacy?.thread_id) {
       if (!user) await storage.ensureUser({ userId });
       user = await storage.adoptLegacyTopic(userId, legacy.thread_id, Boolean(legacy.closed));
+      if (!user?.topicId) return null;
     }
-    if (!user?.topicId) return null;
-    const matchesLegacy = String(legacy?.thread_id) === user.topicId;
-    return {
-      thread_id: Number(user.topicId),
-      title: matchesLegacy ? legacy.title : null,
-      closed: user.topicState === "closed" || user.topicState === null && (user.status === "closed" || matchesLegacy && Boolean(legacy.closed))
-    };
+    return resolveTopicRecord(user, legacy);
   }
   async function resolveUser(env, topicId) {
     const storage = createD1Storage(env.TG_BOT_DB);
@@ -2765,7 +2771,7 @@ function createAdminActions(deps) {
   const readSafely = (work, fallback) => Promise.resolve().then(work).catch(() => fallback);
   const HOURLY_NOTICE_TTL_SECONDS2 = 3600;
   async function panel(env, threadId, userId) {
-    const [resolvedFrom, ban2, muted, rec, note2, d1User, verification] = await Promise.all([
+    const [resolvedFrom, ban2, mutedKv, rec, note2, d1User, verification] = await Promise.all([
       readSafely(
         async () => await resolveUserFromForTopic2(env, userId, null) || {},
         {}
@@ -2784,6 +2790,10 @@ function createAdminActions(deps) {
       )
     ]);
     const from = resolvedFrom;
+    const topic = resolveTopicRecord(d1User, rec);
+    const banned = Boolean(ban2) || d1User?.status === "banned";
+    const muted = Boolean(mutedKv) || Boolean(d1User?.isMuted);
+    const closed = Boolean(topic?.closed);
     const name = escapeHtml2(formatUserName(from));
     const un = from.username ? `@${escapeHtml2(from.username)}` : "\u65E0\u7528\u6237\u540D";
     let lastMsgLine = "\u6700\u8FD1\u6D88\u606F: \u65E0";
@@ -2795,8 +2805,8 @@ function createAdminActions(deps) {
       SEP_LINE2,
       `\u{1F464} ${name} \xB7 ${un}`,
       `UID <code>${userId}</code>`,
-      rec?.title ? `\u8BDD\u9898: ${escapeHtml2(String(rec.title))}` : "",
-      `\u72B6\u6001  ${formatUserStatusChips2({ banned: Boolean(ban2), muted: Boolean(muted), closed: Boolean(rec?.closed) })}`,
+      topic?.title ? `\u8BDD\u9898: ${escapeHtml2(String(topic.title))}` : "",
+      `\u72B6\u6001  ${formatUserStatusChips2({ banned, muted, closed })}`,
       d1Status ? `D1: <code>${escapeHtml2(d1Status)}</code>` : "",
       lastMsgLine,
       note2 ? `\u{1F4DD} ${escapeHtml2(String(note2).slice(0, 80))}${String(note2).length > 80 ? "\u2026" : ""}` : "\u{1F4DD} \u65E0\u5907\u6CE8 \xB7 <code>/note \u5185\u5BB9</code> \u6DFB\u52A0",
@@ -2810,9 +2820,9 @@ function createAdminActions(deps) {
       text,
       parse_mode: "HTML",
       reply_markup: buildUserActionKeyboard2(userId, {
-        banned: Boolean(ban2),
-        muted: Boolean(muted),
-        closed: Boolean(rec?.closed),
+        banned,
+        muted,
+        closed,
         trusted
       })
     });
@@ -3112,19 +3122,38 @@ function createAdminActions(deps) {
   async function info(env, threadId, userId) {
     const userKey = `user:${userId}`;
     let userRec = await safeGetJSON2(env, userKey, null);
-    const verifyStatus = await getVerificationState2(env, userId);
-    const banStatus = await env.TOPIC_MAP.get(`banned:${userId}`);
-    const from = await resolveUserFromForTopic2(env, userId, null);
+    const [verifyStatus, banStatus, mutedKv, note2, d1User, from] = await Promise.all([
+      getVerificationState2(env, userId),
+      env.TOPIC_MAP.get(`banned:${userId}`),
+      env.TOPIC_MAP.get(`muted:${userId}`),
+      env.TOPIC_MAP.get(`note:${userId}`),
+      readSafely(
+        () => env.TG_BOT_DB ? createD1Storage2(env.TG_BOT_DB).getUser(userId) : null,
+        null
+      ),
+      resolveUserFromForTopic2(env, userId, null)
+    ]);
+    const topic = resolveTopicRecord(d1User, userRec);
+    const banned = Boolean(banStatus) || d1User?.status === "banned";
+    const muted = Boolean(mutedKv) || Boolean(d1User?.isMuted);
+    const closed = Boolean(topic?.closed);
     const resolvedTitle = buildTopicTitle2(from);
-    if (userRec?.thread_id && resolvedTitle && resolvedTitle !== "User" && isPlaceholderTopicTitle(userRec.title)) {
+    let topicTitleValue = topic?.title ?? null;
+    if (topic?.thread_id && topicTitleValue && resolvedTitle && resolvedTitle !== "User" && isPlaceholderTopicTitle(topicTitleValue)) {
       try {
         const edit = await tgCall2(env, "editForumTopic", {
           chat_id: env.SUPERGROUP_ID,
-          message_thread_id: userRec.thread_id,
+          message_thread_id: topic.thread_id,
           name: resolvedTitle
         });
         if (edit?.ok) {
-          userRec = { ...userRec, title: resolvedTitle };
+          topicTitleValue = resolvedTitle;
+          userRec = {
+            ...userRec || {},
+            thread_id: topic.thread_id,
+            title: resolvedTitle,
+            closed
+          };
           await env.TOPIC_MAP.put(userKey, JSON.stringify(userRec));
         }
       } catch (e) {
@@ -3134,22 +3163,12 @@ function createAdminActions(deps) {
     const displayName = escapeHtml2(formatUserName(from));
     const usernameText = from.username ? `@${escapeHtml2(from.username)}` : "\u65E0";
     const openLink = from.username ? `<a href="https://t.me/${escapeHtml2(from.username)}">\u6253\u5F00\u4E3B\u9875 @${escapeHtml2(from.username)}</a>` : `<a href="tg://user?id=${userId}">\u6253\u5F00\u7528\u6237\u8D44\u6599</a>`;
-    const topicTitle = escapeHtml2(userRec?.title || resolvedTitle || "\u672A\u77E5");
+    const topicTitle = escapeHtml2(topicTitleValue || resolvedTitle || "\u672A\u77E5");
     const trusted = verifyStatus?.type === "trusted" || verifyStatus?.type === "legacy_trusted";
     const verifyText = verifyStatus ? trusted ? "\u{1F31F} \u6C38\u4E45\u4FE1\u4EFB" : "\u2705 \u5DF2\u9A8C\u8BC1" : "\u274C \u672A\u9A8C\u8BC1";
-    const banText = banStatus ? "\u{1F6AB} \u5DF2\u5C01\u7981" : "\u2705 \u6B63\u5E38";
-    const muted = await env.TOPIC_MAP.get(`muted:${userId}`);
-    const note2 = await env.TOPIC_MAP.get(`note:${userId}`);
-    let lastMsgAt = null;
-    let d1Status = null;
-    if (env.TG_BOT_DB) {
-      try {
-        const u = await createD1Storage2(env.TG_BOT_DB).getUser(userId);
-        lastMsgAt = u?.lastMessageAt ?? null;
-        d1Status = u?.status ?? null;
-      } catch {
-      }
-    }
+    const banText = banned ? "\u{1F6AB} \u5DF2\u5C01\u7981" : "\u2705 \u6B63\u5E38";
+    const lastMsgAt = d1User?.lastMessageAt ?? null;
+    const d1Status = d1User?.status ?? null;
     const lines = [
       "\u{1F464} <b>\u7528\u6237\u4FE1\u606F</b>",
       `\u59D3\u540D: ${displayName}`,
@@ -3158,7 +3177,7 @@ function createAdminActions(deps) {
       `Topic ID: <code>${threadId}</code>`,
       `\u8BDD\u9898\u6807\u9898: ${topicTitle}`,
       `\u9A8C\u8BC1: ${verifyText}`,
-      `\u5C01\u7981: ${banText} \xB7 \u9759\u97F3: ${muted ? "\u{1F507} \u662F" : "\u5426"} \xB7 \u4F1A\u8BDD\u5173\u95ED: ${userRec?.closed ? "\u662F" : "\u5426"}`,
+      `\u5C01\u7981: ${banText} \xB7 \u9759\u97F3: ${muted ? "\u{1F507} \u662F" : "\u5426"} \xB7 \u4F1A\u8BDD\u5173\u95ED: ${closed ? "\u662F" : "\u5426"}`,
       d1Status ? `D1 \u72B6\u6001: <code>${escapeHtml2(d1Status)}</code>` : "",
       `\u6700\u8FD1\u6D88\u606F: ${formatTimeBoth2(lastMsgAt)}`,
       note2 ? `\u5907\u6CE8: ${escapeHtml2(note2)}` : "\u5907\u6CE8: \u65E0\uFF08/note \u5185\u5BB9\uFF09",
@@ -3172,9 +3191,9 @@ function createAdminActions(deps) {
       parse_mode: "HTML",
       disable_web_page_preview: true,
       reply_markup: buildUserActionKeyboard2(userId, {
-        banned: Boolean(banStatus),
-        muted: Boolean(muted),
-        closed: Boolean(userRec?.closed),
+        banned,
+        muted,
+        closed,
         trusted
       })
     });
@@ -3739,7 +3758,7 @@ function createVerificationModule(deps) {
     for (const key of pending) {
       try {
         const result = await runVerificationReplay2(env, key);
-        if (result.status === "delivered" && !result.duplicate) forwardedCount++;
+        if (result.status === "delivered") forwardedCount++;
         if (result.status === "queued") queuedCount++;
         if (result.status === "failed") failedCount++;
         if (result.status === "unknown") unknownCount++;
@@ -6083,7 +6102,7 @@ var CONFIG = {
   RETRY_COUNT_TTL_SECONDS: 3600
   // 话题健康重试计数有效期：超过即视为从未失败，避免历史失败永久生效
 };
-var GATEWAY_VERSION = "1.4.3";
+var GATEWAY_VERSION = "1.4.4";
 var TOPIC_TITLE_PLACEHOLDER = "User";
 var HOURLY_NOTICE_TTL_SECONDS = 3600;
 var threadHealthCache = /* @__PURE__ */ new Map();
@@ -7032,7 +7051,7 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
     if (!rec || !rec.thread_id) {
       throw new Error("\u521B\u5EFA\u8BDD\u9898\u5931\u8D25");
     }
-  } else if (isPlaceholderTopicTitle(rec.title)) {
+  } else if (rec.title == null || isPlaceholderTopicTitle(rec.title)) {
     try {
       const resolvedFrom = await resolveUserFromForTopic(env, userId, msg.from);
       const title = buildTopicTitle(resolvedFrom);
@@ -7042,7 +7061,7 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
           message_thread_id: rec.thread_id,
           name: title
         });
-        if (edit?.ok) {
+        if (edit?.ok || rec.title == null) {
           rec.title = title;
           await topicBinding.cache(env, userId, rec);
         }
@@ -7507,7 +7526,10 @@ async function deliverQueuedMessage(env, job) {
     if (!await getVerificationState(env, userId, user) || await env.TOPIC_MAP.get(`needs_verify:${userId}`)) {
       return { status: "retryable", code: "verification_not_visible", retryAfter: 60 };
     }
-    if (await store.getMessageLink(direction, sourceChatId, first.id)) return { status: "delivered", duplicate: true };
+    const existing = await store.getMessageLink(direction, sourceChatId, first.id);
+    if (existing) {
+      return Number(existing.targetMessageId) > 0 ? { status: "delivered", duplicate: true } : { status: "unknown", code: "missing_target_message_id" };
+    }
     const result = await forwardToTopic(message, userId, `user:${userId}`, env, null, { fromQueue: true });
     if (result.status === "rejected") return { status: "failed", code: "conversation_unavailable" };
     return result;

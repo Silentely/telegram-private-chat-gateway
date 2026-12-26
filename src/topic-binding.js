@@ -4,6 +4,24 @@ const LEGACY_SCAN_LIMIT = 200;
 const LEGACY_MISS_TTL_MS = 5 * 60 * 1000;
 const LEGACY_MISS_LIMIT = 1000;
 
+/**
+ * 合并 D1 话题状态与旧 KV 记录：D1 已绑定时以 D1 为准，仅在 D1 尚无话题状态时回退旧 KV。
+ * @returns {{thread_id:number, title:string|null, closed:boolean}|null}
+ */
+export function resolveTopicRecord(user, legacy) {
+  const legacyFallback = !user || (!user.topicId && !user.topicState);
+  const topicId = user?.topicId ?? (legacyFallback ? legacy?.thread_id : null);
+  if (!topicId) return null;
+  const matchesLegacy = String(legacy?.thread_id) === String(topicId);
+  return {
+    thread_id: Number(topicId),
+    title: matchesLegacy ? (legacy?.title ?? null) : null,
+    closed: user?.topicState === 'closed' || (user?.topicState == null && (
+      user?.status === 'closed' || (matchesLegacy && Boolean(legacy?.closed))
+    )),
+  };
+}
+
 export function createTopicBinding({ safeGetJSON, logger }) {
   const legacyMisses = new WeakMap();
   async function read(env, userId) {
@@ -15,17 +33,9 @@ export function createTopicBinding({ safeGetJSON, logger }) {
     if (!user?.topicId && !user?.topicState && legacy?.thread_id) {
       if (!user) await storage.ensureUser({ userId });
       user = await storage.adoptLegacyTopic(userId, legacy.thread_id, Boolean(legacy.closed));
+      if (!user?.topicId) return null;
     }
-    if (!user?.topicId) return null;
-
-    const matchesLegacy = String(legacy?.thread_id) === user.topicId;
-    return {
-      thread_id: Number(user.topicId),
-      title: matchesLegacy ? legacy.title : null,
-      closed: user.topicState === 'closed' || (user.topicState === null && (
-        user.status === 'closed' || (matchesLegacy && Boolean(legacy.closed))
-      )),
-    };
+    return resolveTopicRecord(user, legacy);
   }
 
   async function resolveUser(env, topicId) {

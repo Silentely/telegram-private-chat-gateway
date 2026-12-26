@@ -9,7 +9,7 @@ import {
   readKvBlockedWords,
   invalidateBlockedWordsCache,
 } from './blocked-words.js';
-import { createTopicBinding } from './topic-binding.js';
+import { createTopicBinding, resolveTopicRecord } from './topic-binding.js';
 import { ADMIN_COPY, USER_COPY } from './user-copy.js';
 import {
   parseSpamKeywords,
@@ -52,7 +52,7 @@ export function createAdminActions(deps) {
   const HOURLY_NOTICE_TTL_SECONDS = 3600;
 
   async function panel(env, threadId, userId) {
-    const [resolvedFrom, ban, muted, rec, note, d1User, verification] = await Promise.all([
+    const [resolvedFrom, ban, mutedKv, rec, note, d1User, verification] = await Promise.all([
       readSafely(
         async () => (await resolveUserFromForTopic(env, userId, null)) || {},
         {},
@@ -73,6 +73,10 @@ export function createAdminActions(deps) {
       ),
     ]);
     const from = resolvedFrom;
+    const topic = resolveTopicRecord(d1User, rec);
+    const banned = Boolean(ban) || d1User?.status === 'banned';
+    const muted = Boolean(mutedKv) || Boolean(d1User?.isMuted);
+    const closed = Boolean(topic?.closed);
     const name = escapeHtml(formatUserName(from));
     const un = from.username ? `@${escapeHtml(from.username)}` : '无用户名';
     let lastMsgLine = '最近消息: 无';
@@ -86,8 +90,8 @@ export function createAdminActions(deps) {
       SEP_LINE,
       `👤 ${name} · ${un}`,
       `UID <code>${userId}</code>`,
-      rec?.title ? `话题: ${escapeHtml(String(rec.title))}` : '',
-      `状态  ${formatUserStatusChips({ banned: Boolean(ban), muted: Boolean(muted), closed: Boolean(rec?.closed) })}`,
+      topic?.title ? `话题: ${escapeHtml(String(topic.title))}` : '',
+      `状态  ${formatUserStatusChips({ banned, muted, closed })}`,
       d1Status ? `D1: <code>${escapeHtml(d1Status)}</code>` : '',
       lastMsgLine,
       note
@@ -103,9 +107,9 @@ export function createAdminActions(deps) {
       text,
       parse_mode: 'HTML',
       reply_markup: buildUserActionKeyboard(userId, {
-        banned: Boolean(ban),
-        muted: Boolean(muted),
-        closed: Boolean(rec?.closed),
+        banned,
+        muted,
+        closed,
         trusted,
       }),
     });
@@ -433,26 +437,46 @@ export function createAdminActions(deps) {
   async function info(env, threadId, userId) {
     const userKey = `user:${userId}`;
     let userRec = await safeGetJSON(env, userKey, null);
-    const verifyStatus = await getVerificationState(env, userId);
-    const banStatus = await env.TOPIC_MAP.get(`banned:${userId}`);
+    const [verifyStatus, banStatus, mutedKv, note, d1User, from] = await Promise.all([
+      getVerificationState(env, userId),
+      env.TOPIC_MAP.get(`banned:${userId}`),
+      env.TOPIC_MAP.get(`muted:${userId}`),
+      env.TOPIC_MAP.get(`note:${userId}`),
+      readSafely(
+        () => env.TG_BOT_DB ? createD1Storage(env.TG_BOT_DB).getUser(userId) : null,
+        null,
+      ),
+      resolveUserFromForTopic(env, userId, null),
+    ]);
+    const topic = resolveTopicRecord(d1User, userRec);
+    const banned = Boolean(banStatus) || d1User?.status === 'banned';
+    const muted = Boolean(mutedKv) || Boolean(d1User?.isMuted);
+    const closed = Boolean(topic?.closed);
 
     // 补全资料并尽量修复历史「User」占位话题名
-    const from = await resolveUserFromForTopic(env, userId, null);
     const resolvedTitle = buildTopicTitle(from);
+    let topicTitleValue = topic?.title ?? null;
     if (
-      userRec?.thread_id
+      topic?.thread_id
+      && topicTitleValue
       && resolvedTitle
       && resolvedTitle !== 'User'
-      && isPlaceholderTopicTitle(userRec.title)
+      && isPlaceholderTopicTitle(topicTitleValue)
     ) {
       try {
         const edit = await tgCall(env, 'editForumTopic', {
           chat_id: env.SUPERGROUP_ID,
-          message_thread_id: userRec.thread_id,
+          message_thread_id: topic.thread_id,
           name: resolvedTitle,
         });
         if (edit?.ok) {
-          userRec = { ...userRec, title: resolvedTitle };
+          topicTitleValue = resolvedTitle;
+          userRec = {
+            ...(userRec || {}),
+            thread_id: topic.thread_id,
+            title: resolvedTitle,
+            closed,
+          };
           await env.TOPIC_MAP.put(userKey, JSON.stringify(userRec));
         }
       } catch (e) {
@@ -468,23 +492,14 @@ export function createAdminActions(deps) {
     const openLink = from.username
       ? `<a href="https://t.me/${escapeHtml(from.username)}">打开主页 @${escapeHtml(from.username)}</a>`
       : `<a href="tg://user?id=${userId}">打开用户资料</a>`;
-    const topicTitle = escapeHtml(userRec?.title || resolvedTitle || '未知');
+    const topicTitle = escapeHtml(topicTitleValue || resolvedTitle || '未知');
     const trusted = verifyStatus?.type === 'trusted' || verifyStatus?.type === 'legacy_trusted';
     const verifyText = verifyStatus
       ? (trusted ? '🌟 永久信任' : '✅ 已验证')
       : '❌ 未验证';
-    const banText = banStatus ? '🚫 已封禁' : '✅ 正常';
-    const muted = await env.TOPIC_MAP.get(`muted:${userId}`);
-    const note = await env.TOPIC_MAP.get(`note:${userId}`);
-    let lastMsgAt = null;
-    let d1Status = null;
-    if (env.TG_BOT_DB) {
-      try {
-        const u = await createD1Storage(env.TG_BOT_DB).getUser(userId);
-        lastMsgAt = u?.lastMessageAt ?? null;
-        d1Status = u?.status ?? null;
-      } catch { /* ignore */ }
-    }
+    const banText = banned ? '🚫 已封禁' : '✅ 正常';
+    const lastMsgAt = d1User?.lastMessageAt ?? null;
+    const d1Status = d1User?.status ?? null;
 
     const lines = [
       '👤 <b>用户信息</b>',
@@ -494,7 +509,7 @@ export function createAdminActions(deps) {
       `Topic ID: <code>${threadId}</code>`,
       `话题标题: ${topicTitle}`,
       `验证: ${verifyText}`,
-      `封禁: ${banText} · 静音: ${muted ? '🔇 是' : '否'} · 会话关闭: ${userRec?.closed ? '是' : '否'}`,
+      `封禁: ${banText} · 静音: ${muted ? '🔇 是' : '否'} · 会话关闭: ${closed ? '是' : '否'}`,
       d1Status ? `D1 状态: <code>${escapeHtml(d1Status)}</code>` : '',
       `最近消息: ${formatTimeBoth(lastMsgAt)}`,
       note ? `备注: ${escapeHtml(note)}` : '备注: 无（/note 内容）',
@@ -511,9 +526,9 @@ export function createAdminActions(deps) {
       parse_mode: "HTML",
       disable_web_page_preview: true,
       reply_markup: buildUserActionKeyboard(userId, {
-        banned: Boolean(banStatus),
-        muted: Boolean(muted),
-        closed: Boolean(userRec?.closed),
+        banned,
+        muted,
+        closed,
         trusted,
       }),
     });

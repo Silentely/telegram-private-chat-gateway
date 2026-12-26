@@ -207,6 +207,46 @@ describe('admin-actions 管理动作', () => {
     expect(msg.body.text).toContain('状态正常');
   });
 
+  it('panel/info 以 D1 为准展示话题关闭、封禁和静音状态', async () => {
+    const { actions, calls, env, keyboardStates } = createActions();
+    const db = createD1Storage(env.TG_BOT_DB);
+    await db.upsertUser({ userId: '42', status: 'active', topicId: 88 });
+    await db.updateUserState(42, { topicState: 'closed', isMuted: true });
+
+    await actions.panel(env, 88, 42);
+    expect(calls.at(-1).body.text).toContain('已静音');
+    expect(calls.at(-1).body.text).toContain('已关闭');
+    expect(keyboardStates.at(-1).state).toMatchObject({
+      banned: false, muted: true, closed: true,
+    });
+
+    calls.length = 0;
+    await actions.info(env, 88, 42);
+    expect(calls.at(-1).body.text).toContain('静音: 🔇 是');
+    expect(calls.at(-1).body.text).toContain('会话关闭: 是');
+    expect(keyboardStates.at(-1).state).toMatchObject({
+      banned: false, muted: true, closed: true,
+    });
+
+    await db.updateUserState(42, { status: 'banned' });
+    calls.length = 0;
+    await actions.panel(env, 88, 42);
+    expect(calls.at(-1).body.text).toContain('已封禁');
+    expect(keyboardStates.at(-1).state.banned).toBe(true);
+  });
+
+  it('panel 以 D1 打开状态覆盖过期 KV 关闭标记', async () => {
+    const { actions, env, keyboardStates } = createActions();
+    const db = createD1Storage(env.TG_BOT_DB);
+    await db.upsertUser({ userId: '42', status: 'active', topicId: 88 });
+    await db.updateUserState(42, { topicState: 'open' });
+    await env.TOPIC_MAP.put('user:42', JSON.stringify({ thread_id: 88, title: '测试用户', closed: true }));
+
+    await actions.panel(env, 88, 42);
+
+    expect(keyboardStates.at(-1).state.closed).toBe(false);
+  });
+
   it('panel 将当前用户状态传给动态操作键盘', async () => {
     const { actions, env, keyboardStates } = createActions();
     const db = createD1Storage(env.TG_BOT_DB);

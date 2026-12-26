@@ -42,15 +42,18 @@ flowchart LR
 
 | 路径 | 职责 |
 |------|------|
-| `worker.js` | Telegram 业务编排、验证、会话转发、用户状态命令、媒体组；接入管理看板 handlers |
+| `worker.js` | Telegram 业务编排、验证、会话转发、投递恢复、用户状态命令、媒体组；接入管理看板 handlers |
 | `src/app.js` | HTTP 安全入口、Webhook 校验、migrations 和 Scheduled 入口 |
 | `src/update-router.js` | Telegram Update 幂等声明、完成和重试状态 |
 | `src/conversation-service.js` | 编辑消息映射与修改通知（新消息/话题链路由 worker.js 编排） |
 | `src/admin-service.js` | 角色权限、资料卡操作（`v1:*`）、规则和审计 |
-| `src/admin-commands.js` | 群管理命令与 `adm:*` 回调编排（menu/sysinfo/stats/rank/find/notes） |
+| `src/admin-commands.js` | 群管理命令与 `adm:*` 回调编排（menu/pending/sysinfo/stats/rank/find/notes） |
 | `src/admin-actions.js` | 管理动作命令：用户状态操作、词库管理、批量清理 |
 | `src/verification.js` | 人机验证编排：本地题库 + Turnstile + 待发消息回放 |
-| `src/media-group.js` | 媒体组合并延迟转发与过期清理 |
+| `src/topic-binding.js` | D1 正反向话题绑定、旧 KV 迁移、关闭状态同步 |
+| `src/message-delivery.js` | 引用定位、消息复制、投递结果分类与映射确认 |
+| `src/delivery-runner.js` | 投递任务认领、限流重试与结果回调 |
+| `src/media-group.js` | 相册按源消息 ID 聚合与批量复制 |
 | `src/blocked-words.js` | 屏蔽词库（硬编码 + KV 动态）共享读取 |
 | `src/daily-stats.js` | CST 日历日统计 KV 读写共享 |
 | `src/admin-ui-format.js` | 管理键盘与展示纯函数 |
@@ -62,7 +65,7 @@ flowchart LR
 | `src/telegram-client.js` | Telegram API 超时、重试和错误分类 |
 | `src/logger.js` | 结构化日志和递归脱敏 |
 | `src/maintenance-service.js` | D1 保留期清理 |
-| `src/storage/` | D1、KV、短期状态和 Schema migrations |
+| `src/storage/` | D1、KV、短期状态、`delivery-store.js` 投递任务和 Schema migrations |
 | `tests/unit/` | 纯函数和服务单元测试 |
 | `tests/integration/` | HTTP、D1、会话、幂等、管理命令和维护集成测试 |
 
@@ -90,7 +93,7 @@ pnpm run sync-docs
 - 必需变量：`SUPERGROUP_ID`
 - 推荐变量：`OWNER_IDS`
 - 必需 Bindings：`TOPIC_MAP`、`TG_BOT_DB`
-- 可选变量：`TURNSTILE_SITE_KEY`、`VERIFICATION_PAGE_URL`、`ADMIN_IDS`、`SPAM_KEYWORDS`、`API_BASE`
+- 可选变量：`BOT_USERNAME`、`TURNSTILE_SITE_KEY`、`VERIFICATION_PAGE_URL`、`ADMIN_IDS`、`SPAM_KEYWORDS`、`API_BASE`
 
 完整说明见 `docs/configuration.md`。
 
@@ -187,18 +190,18 @@ pnpm run sync-docs
 | `runVerificationReplay` | L1808 | — |
 | `userDeliveryBlocked` | L1812 | — |
 | `deliverQueuedMessage` | L1821 | — |
-| `notifyPrivateDelivery` | L1874 | — |
-| `replyDeliveryText` | L1900 | — |
-| `notifyReplyDelivery` | L1908 | — |
-| `editReplyReceipt` | L1917 | — |
-| `sendQueuedReplyReceipt` | L1925 | — |
-| `notifyQueuedDeliveryOutcome` | L1941 | — |
-| `createTopic` | L1971 | ---------------- 其他辅助函数 ---------------- |
-| `updateThreadStatus` | L1979 | — |
-| `buildTopicTitle` | L1987 | 资料缺失时勿在调用方传入仅 { id } 的 from（会退化为 "User"）；应先 resolveUserFromForTopic。 |
-| `getTelegramClient` | L2016 | — |
-| `tgCall` | L2038 | — |
-| `runScheduled` | L2068 | — |
+| `notifyPrivateDelivery` | L1879 | — |
+| `replyDeliveryText` | L1905 | — |
+| `notifyReplyDelivery` | L1913 | — |
+| `editReplyReceipt` | L1922 | — |
+| `sendQueuedReplyReceipt` | L1930 | — |
+| `notifyQueuedDeliveryOutcome` | L1946 | — |
+| `createTopic` | L1976 | ---------------- 其他辅助函数 ---------------- |
+| `updateThreadStatus` | L1984 | — |
+| `buildTopicTitle` | L1992 | 资料缺失时勿在调用方传入仅 { id } 的 from（会退化为 "User"）；应先 resolveUserFromForTopic。 |
+| `getTelegramClient` | L2021 | — |
+| `tgCall` | L2043 | — |
+| `runScheduled` | L2073 | — |
 
 ### src/utils.js 纯函数
 

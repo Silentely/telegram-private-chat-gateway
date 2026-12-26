@@ -489,6 +489,7 @@ export function createVerificationModule(deps) {
     }
     const prepared = [];
     for (const id of limited) {
+      // 兼容升级前旧 Worker 写入的已转发标记。
       if (await env.TOPIC_MAP.get(`forwarded:${userId}:${id}`)) continue;
       const key = await enqueueVerificationReplay(env, userId, id, quotes.get(id) ?? references.get(id));
       if (key) prepared.push(key);
@@ -504,7 +505,7 @@ export function createVerificationModule(deps) {
     for (const key of pending) {
       try {
         const result = await runVerificationReplay(env, key);
-        if (result.status === 'delivered' && !result.duplicate) forwardedCount++;
+        if (result.status === 'delivered') forwardedCount++;
         if (result.status === 'queued') queuedCount++;
         if (result.status === 'failed') failedCount++;
         if (result.status === 'unknown') unknownCount++;

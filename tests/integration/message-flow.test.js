@@ -707,6 +707,33 @@ describe('主消息链路（worker.fetch 全链路）', () => {
     expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(1);
   });
 
+  it('D1 绑定话题缺少 KV 标题缓存时只回填一次，避免重复调用编辑接口', async () => {
+    let edits = 0;
+    const telegram = createTelegramMock({
+      editForumTopic: async () => {
+        edits++;
+        return { ok: false, error_code: 400, description: 'Bad Request: TOPIC_NOT_MODIFIED' };
+      },
+    });
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const env = createMockEnv();
+    const userId = 901;
+    await ensureMigrations(env.TG_BOT_DB);
+    const storage = createD1Storage(env.TG_BOT_DB);
+    await storage.upsertUser({ userId: String(userId), firstName: '用户901' });
+    await storage.updateUserState(userId, { topicId: 1901 });
+    await preVerify(env, userId);
+    for (const id of [951, 952]) {
+      const { flush } = await send(messageUpdate(privateMessage(userId, id), 9000 + id), env, telegram);
+      await flush();
+    }
+    expect(edits).toBe(1);
+    expect(telegram.calls.filter(call => call.method === 'forwardMessage')).toHaveLength(2);
+    expect(JSON.parse(await env.TOPIC_MAP.get(`user:${userId}`))).toMatchObject({
+      thread_id: 1901, title: '用户901', closed: false,
+    });
+  });
+
   it('待回复从访客投递确认开始，管理指令和排队中的客服回复都不会结清', async () => {
     vi.useFakeTimers();
     let limited = true;
@@ -789,6 +816,75 @@ describe('主消息链路（worker.fetch 全链路）', () => {
       expect(telegram.calls.some(call => call.body.reply_parameters?.message_id === 2000
         && call.body.text?.includes('无法确认'))).toBe(true);
       expect(telegram.calls.filter(call => call.method === 'copyMessage')).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('验证回放遇到历史占位映射时记录未知结果，不误报已送达', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      await ensureMigrations(db);
+      const userId = 742;
+      await send(messageUpdate(privateMessage(userId, 820), 11820), env, telegram);
+      const quiz = telegram.calls.find(call => call.method === 'sendMessage' && call.body.reply_markup);
+      const [, verifyId] = quiz.body.reply_markup.inline_keyboard[0][0].callback_data.split(':');
+      const challenge = JSON.parse(await env.TOPIC_MAP.get(`chal:${verifyId}`));
+      const store = createD1Storage(db);
+      await store.saveMessageLink({
+        direction: 'user_to_admin', sourceChatId: userId, sourceMessageId: 820,
+        targetChatId: SUPERGROUP_ID, targetMessageId: 0, topicId: 77, userId,
+      });
+      const { flush } = await send({
+        update_id: 11821,
+        callback_query: {
+          id: 'placeholder-replay', data: `verify:${verifyId}:${challenge.answerIndex}`,
+          from: privateMessage(userId, 820).from,
+          message: { message_id: 821, chat: { id: userId }, text: quiz.body.text },
+        },
+      }, env, telegram);
+      await flush();
+      await expect(createDeliveryStore(db).get(`reference:user_to_admin:${userId}:820`))
+        .resolves.toMatchObject({ state: 'failed', error_code: 'missing_target_message_id' });
+      expect(telegram.calls.some(call => call.method === 'forwardMessage')).toBe(false);
+      expect(telegram.calls.some(call => call.method === 'sendMessage'
+        && call.body.chat_id === userId && call.body.text.includes('无法确认消息是否送达'))).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('验证回放遇到已送达映射时计入成功回执', async () => {
+    const telegram = createTelegramMock();
+    vi.stubGlobal('fetch', telegram.fetchImpl);
+    const db = createSQLiteBinding();
+    try {
+      const env = createMockEnv({ TG_BOT_DB: db });
+      await ensureMigrations(db);
+      const userId = 743;
+      await send(messageUpdate(privateMessage(userId, 830), 11830), env, telegram);
+      const quiz = telegram.calls.find(call => call.method === 'sendMessage' && call.body.reply_markup);
+      const [, verifyId] = quiz.body.reply_markup.inline_keyboard[0][0].callback_data.split(':');
+      const challenge = JSON.parse(await env.TOPIC_MAP.get(`chal:${verifyId}`));
+      await createD1Storage(db).saveMessageLink({
+        direction: 'user_to_admin', sourceChatId: userId, sourceMessageId: 830,
+        targetChatId: SUPERGROUP_ID, targetMessageId: 5000, topicId: 78, userId,
+      });
+      const { flush } = await send({
+        update_id: 11831,
+        callback_query: {
+          id: 'delivered-replay', data: `verify:${verifyId}:${challenge.answerIndex}`,
+          from: privateMessage(userId, 830).from,
+          message: { message_id: 831, chat: { id: userId }, text: quiz.body.text },
+        },
+      }, env, telegram);
+      await flush();
+      expect(telegram.calls.some(call => call.method === 'forwardMessage')).toBe(false);
+      expect(telegram.calls.some(call => call.method === 'sendMessage'
+        && call.body.chat_id === userId && call.body.text.includes('条消息已转交客服'))).toBe(true);
     } finally {
       db.close();
     }

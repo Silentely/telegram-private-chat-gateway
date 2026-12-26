@@ -93,7 +93,7 @@ const CONFIG = {
 };
 
 /** 网关版本（展示于 /sysinfo） */
-const GATEWAY_VERSION = '1.4.3';
+const GATEWAY_VERSION = '1.4.4';
 
 /** 话题占位标题：资料缺失时建话题的兜底名称，出现即视为需要修复 */
 const TOPIC_TITLE_PLACEHOLDER = 'User';
@@ -1284,8 +1284,8 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
     if (!rec || !rec.thread_id) {
       throw new Error("创建话题失败");
     }
-  } else if (isPlaceholderTopicTitle(rec.title)) {
-    // 修复 Turnstile 回放建话题时资料缺失导致的占位标题
+  } else if (rec.title == null || isPlaceholderTopicTitle(rec.title)) {
+    // 修复 Turnstile 回放建话题时资料缺失导致的占位标题；标题缓存缺失时也回填一次，避免每条消息重复调用 editForumTopic
     try {
       const resolvedFrom = await resolveUserFromForTopic(env, userId, msg.from);
       const title = buildTopicTitle(resolvedFrom);
@@ -1295,7 +1295,7 @@ async function forwardToTopic(msg, userId, key, env, ctx, { fromQueue = false } 
           message_thread_id: rec.thread_id,
           name: title,
         });
-        if (edit?.ok) {
+        if (edit?.ok || rec.title == null) {
           rec.title = title;
           await topicBinding.cache(env, userId, rec);
         }
@@ -1833,7 +1833,12 @@ async function deliverQueuedMessage(env, job) {
     if (!await getVerificationState(env, userId, user) || await env.TOPIC_MAP.get(`needs_verify:${userId}`)) {
       return { status: 'retryable', code: 'verification_not_visible', retryAfter: 60 };
     }
-    if (await store.getMessageLink(direction, sourceChatId, first.id)) return { status: 'delivered', duplicate: true };
+    const existing = await store.getMessageLink(direction, sourceChatId, first.id);
+    if (existing) {
+      return Number(existing.targetMessageId) > 0
+        ? { status: 'delivered', duplicate: true }
+        : { status: 'unknown', code: 'missing_target_message_id' };
+    }
     const result = await forwardToTopic(message, userId, `user:${userId}`, env, null, { fromQueue: true });
     if (result.status === 'rejected') return { status: 'failed', code: 'conversation_unavailable' };
     return result;
